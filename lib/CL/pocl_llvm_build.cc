@@ -1263,9 +1263,11 @@ int pocl_invoke_lld_link(cl_device_id Device, const char *InFile,
 #ifdef __APPLE__
   ArgStorage.push_back(
       llvm::Triple(Device->llvm_target_triplet).getArchName().str());
+  // lld's Mach-O linker refuses to link without a platform version
   LinkerArgs = {"ld64.lld", "-dylib", "-undefined", "dynamic_lookup",
-                "-arch",    ArgStorage[0].c_str(), "-o", OutFile,
-                InFile};
+                "-arch",    ArgStorage[0].c_str(),
+                "-platform_version", "macos", "13.0", "13.0",
+                "-o", OutFile, InFile};
   Drivers = {{lld::Darwin, &lld::macho::link}};
 #else
   LinkerArgs = {"ld.lld", "--shared", "-o", OutFile, InFile};
