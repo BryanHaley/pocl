@@ -10,6 +10,8 @@
 #cmakedefine BUILD_PTHREAD
 #cmakedefine BUILD_ALMAIF
 #cmakedefine BUILD_VULKAN
+
+#cmakedefine BUILD_METAL
 #cmakedefine BUILD_LEVEL0
 #cmakedefine BUILD_REMOTE_SERVER
 #cmakedefine BUILD_REMOTE_CLIENT

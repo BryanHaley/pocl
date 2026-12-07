@@ -98,6 +98,10 @@
 #include "vulkan/pocl-vulkan.h"
 #endif
 
+#ifdef BUILD_METAL
+#include "metal/pocl-metal.h"
+#endif
+
 #ifdef BUILD_LEVEL0
 #include "level0/pocl-level0.h"
 #endif
@@ -182,6 +186,9 @@ static init_device_ops pocl_devices_init_ops[] = {
 #ifdef BUILD_VULKAN
   INIT_DEV (vulkan),
 #endif
+#ifdef BUILD_METAL
+  INIT_DEV (metal),
+#endif
 #ifdef BUILD_LEVEL0
   INIT_DEV (level0),
 #endif
@@ -219,6 +226,9 @@ char pocl_device_types[POCL_NUM_DEVICE_TYPES][33] = {
 #endif
 #ifdef BUILD_VULKAN
   "vulkan",
+#endif
+#ifdef BUILD_METAL
+  "metal",
 #endif
 #ifdef BUILD_LEVEL0
   "level0",

@@ -157,6 +157,17 @@ if(ENABLE_VULKAN)
   endif()
 endif()
 
+if(ENABLE_METAL)
+  add_subdirectory("metal")
+  set(POCL_DEVICES_OBJS "${POCL_DEVICES_OBJS}"
+    "$<TARGET_OBJECTS:pocl-devices-metal>")
+
+  if(NOT ENABLE_LOADABLE_DRIVERS)
+    list(APPEND POCL_DEVICES_LINK_LIST ${CLSPV_CORE_LIBRARY} ${SPIRV_CROSS_LIBRARIES}
+      "-framework Metal" "-framework Foundation")
+  endif()
+endif()
+
 if(ENABLE_LEVEL0)
   include_directories(AFTER "${LEVEL0_INCLUDE_DIRS}")
   add_subdirectory("level0")

@@ -290,6 +290,7 @@ option(ENABLE_CUDA "Enable the CUDA device driver for NVIDIA devices" OFF)
 
 option(ENABLE_CUDNN "Enable the CUDNN for the CUDA device driver, requires CUDA" OFF)
 
+option(ENABLE_METAL "Driver for Apple GPUs through Metal, compiling with clspv and SPIRV-Cross. Needs CLSPV_INCLUDE_DIR, CLSPV_CORE_LIBRARY, SPIRV_HEADERS_INCLUDE_DIR, SPIRV_CROSS_INCLUDE_DIR and SPIRV_CROSS_LIBRARIES" OFF)
 option(ENABLE_VULKAN "Experimental and incomplete driver that uses the Vulkan API for controlling the device. Please refer to the user manual for the status and open tasks" OFF)
 
 option(ENABLE_LEVEL0 "Experimental and incomplete driver that uses the Level Zero API for controlling the device. Please refer to the user manual for the status and open tasks" OFF)
@@ -2281,6 +2282,19 @@ endif()
 
 ##########################################################
 
+if (ENABLE_METAL)
+  if(NOT APPLE)
+    message(FATAL_ERROR "The Metal driver only builds on macOS")
+  endif()
+  foreach(V CLSPV_INCLUDE_DIR CLSPV_CORE_LIBRARY SPIRV_HEADERS_INCLUDE_DIR SPIRV_CROSS_INCLUDE_DIR SPIRV_CROSS_LIBRARIES)
+    if(NOT ${V})
+      message(FATAL_ERROR "ENABLE_METAL needs ${V}")
+    endif()
+  endforeach()
+  set(OCL_DRIVERS "${OCL_DRIVERS} metal")
+  set(OCL_TARGETS "${OCL_TARGETS} metal")
+endif()
+
 if (ENABLE_VULKAN)
 
   # Use FindVulkan module added with CMAKE 3.7
@@ -2603,6 +2617,7 @@ set(KERNEL_COMPILER_LIB_VERSION "${KER_LIB_CURRENT_VERSION}.0.0")
 set(BUILD_ICD ${ENABLE_ICD})
 set(BUILD_HSA ${ENABLE_HSA})
 set(BUILD_VULKAN ${ENABLE_VULKAN})
+set(BUILD_METAL ${ENABLE_METAL})
 set(BUILD_LEVEL0 ${ENABLE_LEVEL0})
 set(TCE_AVAILABLE ${ENABLE_TCE})
 set(TCEMC_AVAILABLE ${ENABLE_TCEMC})
