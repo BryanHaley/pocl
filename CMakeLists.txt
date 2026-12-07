@@ -1679,10 +1679,13 @@ if (APPLE AND VISIBILITY_HIDDEN)
   add_compile_definitions("CL_API_CALL=__attribute__ ((visibility (\"default\")))")
 endif()
 
-if(ENABLE_ICD OR ENABLE_PROXY_DEVICE OR ANDROID)
-  set(POCL_LIBRARY_NAME "pocl")
-else()
-  set(POCL_LIBRARY_NAME "OpenCL")
+# a build can name the library itself, e.g. -DPOCL_LIBRARY_NAME=moocl
+if(NOT POCL_LIBRARY_NAME)
+  if(ENABLE_ICD OR ENABLE_PROXY_DEVICE OR ANDROID)
+    set(POCL_LIBRARY_NAME "pocl")
+  else()
+    set(POCL_LIBRARY_NAME "OpenCL")
+  endif()
 endif()
 
 # make sure the OpenCL library is found (poclcc links against it)
