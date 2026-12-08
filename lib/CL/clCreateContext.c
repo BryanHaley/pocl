@@ -95,6 +95,7 @@ context_set_properties (cl_context context,
             case CL_EGL_DISPLAY_KHR:
             case CL_GLX_DISPLAY_KHR:
             case CL_CGL_SHAREGROUP_KHR:
+            case 0x10000000: /* CL_CONTEXT_PROPERTY_USE_CGL_SHAREGROUP_APPLE */
               context->gl_interop = CL_TRUE;
               p += 2;
               break;

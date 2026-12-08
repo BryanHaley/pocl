@@ -26,7 +26,8 @@
 enable_language(OBJC)
 
 add_pocl_device_library(pocl-devices-metal
-  pocl-metal.m pocl-metal.h pocl-metal-compile.c pocl-metal-compile.h)
+  pocl-metal.m pocl-metal.h pocl-metal-compile.c pocl-metal-compile.h
+  pocl-metal-printf.cpp pocl-metal-clspv.cpp)
 
 set(METAL_INCLUDES ${CLSPV_INCLUDE_DIR} ${SPIRV_HEADERS_INCLUDE_DIR} ${SPIRV_CROSS_INCLUDE_DIR})
 target_include_directories(pocl-devices-metal PRIVATE ${METAL_INCLUDES})
@@ -36,7 +37,7 @@ set_source_files_properties(pocl-metal.m PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 set(METAL_LIBS ${CLSPV_CORE_LIBRARY} ${SPIRV_CROSS_LIBRARIES}
   "-framework Metal" "-framework Foundation" c++)
 if(ENABLE_LOADABLE_DRIVERS)
-  target_link_libraries(pocl-devices-metal PRIVATE ${METAL_LIBS})
+  target_link_libraries(pocl-devices-metal PRIVATE pocl-devices-basic ${METAL_LIBS})
   # clspv is installed beside the driver
   set_target_properties(pocl-devices-metal PROPERTIES INSTALL_RPATH "@loader_path")
   install(FILES ${CLSPV_CORE_LIBRARY}

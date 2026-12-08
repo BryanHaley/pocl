@@ -146,7 +146,7 @@ pocl_validate_fill_image (cl_command_queue command_queue, cl_mem image,
 
   POCL_RETURN_ERROR_ON ((!image->is_image), CL_INVALID_MEM_OBJECT,
                         "image argument is not an image\n");
-  POCL_RETURN_ERROR_ON ((image->is_gl_texture), CL_INVALID_MEM_OBJECT,
+  POCL_RETURN_ERROR_ON ((image->is_gl_texture && !image->is_gl_acquired), CL_INVALID_MEM_OBJECT,
                         "image is a GL texture\n");
   POCL_RETURN_ON_UNSUPPORTED_IMAGE (image, command_queue->device);
 

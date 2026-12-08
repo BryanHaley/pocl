@@ -1688,6 +1688,14 @@ if(NOT POCL_LIBRARY_NAME)
   endif()
 endif()
 
+# and the platform's name and vendor
+if(NOT POCL_PLATFORM_NAME)
+  set(POCL_PLATFORM_NAME "Portable Computing Language")
+endif()
+if(NOT POCL_PLATFORM_VENDOR)
+  set(POCL_PLATFORM_VENDOR "The pocl project")
+endif()
+
 # make sure the OpenCL library is found (poclcc links against it)
 if(ENABLE_ICD)
   link_directories(${OPENCL_LIBDIR})
@@ -2678,9 +2686,9 @@ include_directories("${CMAKE_BINARY_DIR}")
 
 if(ENABLE_ICD)
   if(POCL_ICD_ABSOLUTE_PATH)
-    set(CONTENT "${POCL_INSTALL_PUBLIC_LIBDIR}/$<TARGET_FILE_NAME:pocl>")
+    set(CONTENT "${POCL_INSTALL_PUBLIC_LIBDIR}/$<TARGET_FILE_NAME:${POCL_LIBRARY_NAME}>")
   else()
-    set(CONTENT "$<TARGET_FILE_NAME:pocl>")
+    set(CONTENT "$<TARGET_FILE_NAME:${POCL_LIBRARY_NAME}>")
   endif()
   file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/pocl.icd" CONTENT "${CONTENT}" CONDITION 1)
   # On Windows Khronos ICD loader looks for vendors in registry.
@@ -2695,7 +2703,7 @@ if(ENABLE_ICD)
     # write icd file for pocl testing
     file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/ocl-vendors")
     file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/ocl-vendors/pocl-tests.icd"
-         CONTENT "$<TARGET_FILE:pocl>" CONDITION 1)
+         CONTENT "$<TARGET_FILE:${POCL_LIBRARY_NAME}>" CONDITION 1)
   endif()
 
   cpack_add_component("icd")

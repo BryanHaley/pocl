@@ -881,6 +881,12 @@ struct pocl_device_ops {
   int (*supports_binary) (cl_device_id device, const size_t length,
                           const char *binary);
 
+  /* optional: the type of a binary supports_binary accepted, for drivers
+     whose binaries are not poclbinaries */
+  cl_program_binary_type (*binary_type) (cl_device_id device,
+                                         const size_t length,
+                                         const char *binary);
+
   /* determine DefinedBuiltinKernel support. Driver should examine the
    * kernel_id and the content of kernel_attributes and return CL_SUCCESS
    * if it supports the required kernel+attributes combination. If it does not,

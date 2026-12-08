@@ -33,6 +33,13 @@ CL_API_ENTRY cl_int CL_API_CALL POname (clGetGLContextInfoKHR) (
 {
   POCL_RETURN_ERROR_COND ((properties == NULL), CL_INVALID_OPERATION);
 
+  /* apps may ask before anything else has set the devices up */
+  cl_platform_id platform;
+  POname (clGetPlatformIDs) (1, &platform, NULL);
+  cl_int err = pocl_init_devices (platform);
+  if (err != CL_SUCCESS)
+    return err;
+
   switch (param_name)
     {
 

@@ -257,6 +257,9 @@ create_program_skeleton (cl_context context, cl_uint num_devices,
               program->binary_sizes[i] = length;
               program->binaries[i] = (unsigned char *)malloc (length);
               memcpy (program->binaries[i], binary, length);
+              if (device->ops->binary_type)
+                program->binary_type = device->ops->binary_type (
+                    device, length, (const char *)binary);
               set_binary_status (binary_status, original_device_list,
                                  original_num_devices, device_list[i],
                                  CL_SUCCESS);

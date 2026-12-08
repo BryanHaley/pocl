@@ -29,4 +29,8 @@
 #include "prototypes.inc"
 GEN_PROTOTYPES (metal)
 
+/* images live in host memory like the CPU devices' */
+#include "prototypes.inc"
+GEN_PROTOTYPES (basic)
+
 #endif /* POCL_METAL_H */

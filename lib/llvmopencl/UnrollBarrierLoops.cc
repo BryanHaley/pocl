@@ -101,7 +101,11 @@ static unsigned getUnrollCount(Loop &L, ScalarEvolution &SE) {
       if (auto *Call = dyn_cast<CallBase>(&I))
         if (Call->cannotDuplicate() && !isa<Barrier>(Call))
           return 0;
+#if LLVM_MAJOR >= 24
+      if (!isa<DbgInfoIntrinsic>(I) && !isa<PseudoProbeInst>(I))
+#else
       if (!I.isDebugOrPseudoInst())
+#endif
         ++Size;
     }
   }

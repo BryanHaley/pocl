@@ -21,6 +21,10 @@
    IN THE SOFTWARE.
 */
 
+/* MooCL has its own, with MooGL, in pocl_moogl.c */
+#ifndef __APPLE__
+
+
 #include <assert.h>
 #include "pocl_util.h"
 #include "pocl_mem_management.h"
@@ -114,3 +118,5 @@ ERROR:
 #endif
 }
 POsym (clEnqueueAcquireGLObjects)
+
+#endif /* __APPLE__ */

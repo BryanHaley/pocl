@@ -208,7 +208,7 @@ set(POCL_LIB_SOURCES  "clCreateContextFromType.c"
                    "pocl_hash.c"
                    "pocl_debug.h" "pocl_debug.c"
                    "pocl_tensor_util.h" "pocl_tensor_util.c"
-                   "pocl_binary.c" "pocl_opengl.c" "pocl_cq_profiling.c"
+                   "pocl_binary.c" "pocl_opengl.c" "pocl_moogl.c" "pocl_cq_profiling.c"
                    "pocl_cmdbuf.h" "pocl_cmdbuf.c"
                    # platform dep
                    "pocl_timing.h" "pocl_threads.h" "pocl_file_util.h"
@@ -285,6 +285,9 @@ if (ENABLE_LLVM)
     list(APPEND EXTRA_LLVM_SOURCES "pocl_llvm_orc.cc")
   endif()
   set(LLVM_API_SOURCES "pocl_llvm_build.cc" "pocl_llvm_metadata.cc" "pocl_llvm_utils.cc" "pocl_llvm_wg.cc" ${EXTRA_LLVM_SOURCES})
+  if(APPLE)
+    list(APPEND LLVM_API_SOURCES "pocl_llvm_apple.cc")
+  endif()
 
   pocl_build_clang_llvm_object(lib_cl_llvm ${LLVM_API_SOURCES})
   if(LLVM_PACKAGE_VERSION)

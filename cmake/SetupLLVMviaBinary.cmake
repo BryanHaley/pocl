@@ -155,6 +155,9 @@ if(STATIC_LLVM)
     list(INSERT CLANG_LIBNAMES 10 clangScalableStaticAnalysisSourceTransformation clangScalableStaticAnalysisAnalyses
          clangScalableStaticAnalysisCore clangDependencyScanning clangSerialization clangUnifiedSymbolResolution)
   endif()
+  if(LLVM_VERSION_MAJOR GREATER_EQUAL 24)
+    list(APPEND CLANG_LIBNAMES clangCodeGenUtils clangToolingCore)
+  endif()
 else()
   # For non-static builds, link against a single shared library
   # instead of multiple component shared libraries.

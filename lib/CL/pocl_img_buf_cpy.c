@@ -68,7 +68,7 @@ pocl_validate_rect_copy (cl_command_queue command_queue,
     {
       POCL_RETURN_ERROR_ON ((!src->is_image), CL_INVALID_MEM_OBJECT,
                             "src is not an image\n");
-      POCL_RETURN_ERROR_ON ((src->is_gl_texture), CL_INVALID_MEM_OBJECT,
+      POCL_RETURN_ERROR_ON ((src->is_gl_texture && !src->is_gl_acquired), CL_INVALID_MEM_OBJECT,
                             "src is a GL texture\n");
       POCL_RETURN_ON_UNSUPPORTED_IMAGE (src, command_queue->device);
       POCL_RETURN_ERROR_ON (((src->type == CL_MEM_OBJECT_IMAGE2D
@@ -97,7 +97,7 @@ pocl_validate_rect_copy (cl_command_queue command_queue,
     {
       POCL_RETURN_ERROR_ON ((!dst->is_image), CL_INVALID_MEM_OBJECT,
                             "dst is not an image\n");
-      POCL_RETURN_ERROR_ON ((dst->is_gl_texture), CL_INVALID_MEM_OBJECT,
+      POCL_RETURN_ERROR_ON ((dst->is_gl_texture && !dst->is_gl_acquired), CL_INVALID_MEM_OBJECT,
                             "dst is a GL texture\n");
       POCL_RETURN_ON_UNSUPPORTED_IMAGE (dst, command_queue->device);
       POCL_RETURN_ERROR_ON (((dst->type == CL_MEM_OBJECT_IMAGE2D

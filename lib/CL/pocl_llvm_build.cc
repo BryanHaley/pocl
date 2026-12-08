@@ -502,6 +502,11 @@ int pocl_llvm_build_program(cl_program program,
 #endif
   }
 
+#if LLVM_MAJOR >= 24
+  // clang 24's front end no longer takes it; the driver ignores it anyway
+  for (size_t at; (at = user_options.find("-cl-mad-enable")) != std::string::npos;)
+    user_options.erase(at, strlen("-cl-mad-enable"));
+#endif
   ss << user_options << " ";
 
   std::string exts = device->extensions;
@@ -1261,13 +1266,16 @@ int pocl_invoke_lld_link(cl_device_id Device, const char *InFile,
   // dlopen()ed, the same way the JIT resolves them, so no C runtime or
   // startup files are needed at link time.
 #ifdef __APPLE__
-  ArgStorage.push_back(
-      llvm::Triple(Device->llvm_target_triplet).getArchName().str());
-  // lld's Mach-O linker refuses to link without a platform version
+  llvm::Triple Target(Device->llvm_target_triplet);
+  // lld's Mach-O linker refuses to link without a platform version; the
+  // kernel objects are built for the triple's
+  llvm::VersionTuple OS = Target.getOSVersion();
+  ArgStorage.push_back(Target.getArchName().str());
+  ArgStorage.push_back(OS.empty() ? "13.0" : OS.getAsString());
   LinkerArgs = {"ld64.lld", "-dylib", "-undefined", "dynamic_lookup",
                 "-arch",    ArgStorage[0].c_str(),
-                "-platform_version", "macos", "13.0", "13.0",
-                "-o", OutFile, InFile};
+                "-platform_version", "macos", ArgStorage[1].c_str(),
+                ArgStorage[1].c_str(), "-o", OutFile, InFile};
   Drivers = {{lld::Darwin, &lld::macho::link}};
 #else
   LinkerArgs = {"ld.lld", "--shared", "-o", OutFile, InFile};

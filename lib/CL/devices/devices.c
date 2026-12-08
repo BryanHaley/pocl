@@ -154,11 +154,42 @@ pocl_get_device_name (unsigned index)
   return NULL;
 }
 
+/* One space between extension names: the lists are built from strings
+   that leave runs of spaces, and some parsers read an empty name between
+   two spaces as a match for any extension. */
+static void
+tidy_extensions (cl_device_id dev)
+{
+  const char *in = dev->extensions;
+  char *out, *o;
+
+  if (!in || !(out = malloc (strlen (in) + 1)))
+    return;
+  o = out;
+  while (*in)
+    {
+      while (*in == ' ')
+        in++;
+      while (*in && *in != ' ')
+        *o++ = *in++;
+      if (*in && o != out)
+        *o++ = ' ';
+    }
+  while (o != out && o[-1] == ' ')
+    o--;
+  *o = 0;
+  dev->extensions = out;
+}
+
 /* Init function prototype */
 typedef void (*init_device_ops)(struct pocl_device_ops*);
 
 /* All init function for device operations available to pocl */
 static init_device_ops pocl_devices_init_ops[] = {
+/* first, so the GPU is device 0 as on Apple's OpenCL */
+#ifdef BUILD_METAL
+  INIT_DEV (metal),
+#endif
 #ifdef BUILD_BASIC
   INIT_DEV (basic),
 #endif
@@ -186,9 +217,6 @@ static init_device_ops pocl_devices_init_ops[] = {
 #ifdef BUILD_VULKAN
   INIT_DEV (vulkan),
 #endif
-#ifdef BUILD_METAL
-  INIT_DEV (metal),
-#endif
 #ifdef BUILD_LEVEL0
   INIT_DEV (level0),
 #endif
@@ -200,6 +228,9 @@ static init_device_ops pocl_devices_init_ops[] = {
 #define POCL_NUM_DEVICE_TYPES (sizeof(pocl_devices_init_ops) / sizeof((pocl_devices_init_ops)[0]))
 
 char pocl_device_types[POCL_NUM_DEVICE_TYPES][33] = {
+#ifdef BUILD_METAL
+  "metal",
+#endif
 #ifdef BUILD_BASIC
   "basic",
 #endif
@@ -226,9 +257,6 @@ char pocl_device_types[POCL_NUM_DEVICE_TYPES][33] = {
 #endif
 #ifdef BUILD_VULKAN
   "vulkan",
-#endif
-#ifdef BUILD_METAL
-  "metal",
 #endif
 #ifdef BUILD_LEVEL0
   "level0",
@@ -570,6 +598,7 @@ add_discovered_device_callback (const char *dev_parameters,
   POCL_GOTO_ERROR_ON ((errcode != CL_SUCCESS), errcode,
                       "Device %i / %s initialization failed! \n",
                       pocl_dev_type_idx, dev_name);
+  tidy_extensions (dev);
 
   LL_APPEND_ATOMIC (pocl_devices, dev);
   POCL_ATOMIC_INC (device_count[pocl_dev_type_idx]);
@@ -817,6 +846,7 @@ pocl_init_devices (cl_platform_id platform)
           POCL_GOTO_ERROR_ON ((errcode != CL_SUCCESS), errcode,
                               "Device %i / %s initialization failed! \n", j,
                               dev_name);
+          tidy_extensions (dev);
 
           LL_APPEND_ATOMIC (pocl_devices, dev);
 

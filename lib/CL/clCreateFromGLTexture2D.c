@@ -21,6 +21,10 @@
    IN THE SOFTWARE.
 */
 
+/* MooCL has its own, with MooGL, in pocl_moogl.c */
+#ifndef __APPLE__
+
+
 #include <assert.h>
 #include "pocl_util.h"
 #include "pocl_shared.h"
@@ -75,3 +79,5 @@ ERROR:
   return NULL;
 }
 POsym(clCreateFromGLTexture2D)
+
+#endif /* __APPLE__ */

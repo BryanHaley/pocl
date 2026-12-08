@@ -694,9 +694,10 @@ void InitializeLLVM() {
             pocl_get_string_option("POCL_DEBUG_LLVM_OPTS", nullptr)) {
       parseOptionsFromCSVString(opts, LLVMOptsString);
     }
+    // LLVM 24 keeps it among the library options instead
     O = opts["inline-threshold"];
-    assert(O && "inline-threshold not found");
-    O->addOccurrence(1, StringRef("inline-threshold"), StringRef("1200"));
+    if (O)
+      O->addOccurrence(1, StringRef("inline-threshold"), StringRef("1200"));
 #if 0
     O = opts["inline-enable-cost-benefit-analysis"];
     assert(O && "inline-enable-cost-benefit-analysis not found");

@@ -56,6 +56,17 @@ extern "C" {
   POCL_EXPORT
   int pocl_bitcode_is_triple (const char *bitcode, size_t size, const char *triple);
 
+  /* Apple's openclc bitcode, and its translation to IR clspv reads */
+  POCL_EXPORT
+  int pocl_is_apple_bitcode (const char *bc, size_t size);
+
+  POCL_EXPORT
+  int pocl_llvm_apple_to_clspv (const char *bc, size_t size, char **out,
+                                size_t *out_size, char **log);
+
+  /* in place, for a CPU device: program->binaries[device_i] */
+  int pocl_llvm_apple_to_device (cl_program program, unsigned device_i);
+
   /* Sets up the native/preferred vector widths at runtime (using LLVM). */
   void cpu_setup_vector_widths (cl_device_id dev);
 

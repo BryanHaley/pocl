@@ -1,3 +1,5 @@
+/* MooCL has its own, with MooGL, in pocl_moogl.c */
+#ifndef __APPLE__
 
 #include "pocl_cl.h"
 
@@ -59,3 +61,5 @@ CL_API_SUFFIX__VERSION_1_0
   return CL_INVALID_OPERATION;
 }
 POsym(clGetGLTextureInfo)
+
+#endif /* __APPLE__ */

@@ -27,20 +27,29 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <clspv/Compiler.h>
 #include <spirv/unified1/NonSemanticClspvReflection.h>
 #include <spirv/unified1/spirv.h>
 #include <spirv_cross_c.h>
 
 #include "pocl-metal-compile.h"
 
-/* -pod-pushconstant puts every plain argument in one block, which Metal takes
-   with setBytes; -global-offset and -work-dim make those built-ins work;
-   -images=0 leaves __IMAGE_SUPPORT__ undefined until images are */
+/* -pod-ubo puts the arguments in one block, which Metal takes with setBytes,
+   and leaves push constants to clspv's own values (it can't have both in
+   push constants); -std430-ubo-layout keeps char8 and char16 arguments,
+   which clspv otherwise takes for padding in that block; -global-offset and
+   -work-dim make those built-ins work;
+   -fp64=0 as Metal has no doubles, which also keeps printf's floats float;
+   -no-zero-allocas because Metal's compiler loses later stores to a private
+   array of 256 bytes or more that was zeroed one element at a time;
+   -physical-storage-buffers passes buffers as 64-bit addresses, so pointers
+   work as in C: NULL, pointer arithmetic, any number of buffers */
 static const char *base_options
-    = "-cl-std=CL1.2 -inline-entry-points -global-offset -pod-pushconstant "
-      "-max-pushconstant-size=4096 -cl-single-precision-constant "
-      "-cl-kernel-arg-info -long-vector -work-dim -images=0";
+    = "-cl-std=CL1.2 -inline-entry-points -global-offset -pod-ubo "
+      "-std430-ubo-layout "
+      "-cl-single-precision-constant "
+      "-cl-kernel-arg-info -long-vector -work-dim -enable-printf "
+      "-printf-buffer-size=1048576 -fp64=0 -no-zero-allocas "
+      "-physical-storage-buffers -arch=spir64 -module-constants-in-storage-buffer";
 
 static void
 add_log (metal_program_t *p, const char *a, const char *b)
@@ -136,6 +145,7 @@ reflect (metal_program_t *p)
   for (int i = 0; i < 3; i++)
     p->wg_spec[i] = p->off_spec[i] = UINT32_MAX;
   p->dim_spec = UINT32_MAX;
+  p->printf_pc_offset = UINT32_MAX;
 
   /* names and constants, then kernels, then what refers to kernels */
   for (int pass = 0; pass < 3 && !err; pass++)
@@ -193,7 +203,14 @@ reflect (metal_program_t *p)
                     k->id = o[1];
                     k->name = strdup (name ? name : "");
                     k->nargs = cval (&ids, a[2]);
+                    {
+                      const char *attrs = na >= 5 ? sval (&ids, a[4]) : NULL;
+                      k->attributes = strdup (attrs ? attrs : "");
+                    }
                     k->args = calloc (k->nargs ? k->nargs : 1, sizeof *k->args);
+                    for (uint32_t i = 0; k->args && i < k->nargs; i++)
+                      k->args[i].order_offset = k->args[i].type_offset
+                          = k->args[i].sampler_offset = UINT32_MAX;
                   }
               }
             else
@@ -284,6 +301,7 @@ reflect (metal_program_t *p)
                     metal_const_t *c = &p->consts[p->nconsts++];
                     c->set = cval (&ids, a[0]);
                     c->binding = cval (&ids, a[1]);
+                    c->pc_offset = UINT32_MAX;
                     c->size = strlen (hex) / 2;
                     c->data = malloc (c->size ? c->size : 1);
                     for (size_t b = 0; c->data && b < c->size; b++)
@@ -300,14 +318,149 @@ reflect (metal_program_t *p)
                       k->reqd[d] = cval (&ids, a[1 + d]);
                     break;
                   }
-                case NonSemanticClspvReflectionArgumentPointerPushConstant:
-                case NonSemanticClspvReflectionArgumentPointerUniform:
                 case NonSemanticClspvReflectionArgumentSampledImage:
+                case NonSemanticClspvReflectionArgumentUniformTexelBuffer:
                 case NonSemanticClspvReflectionArgumentStorageImage:
+                case NonSemanticClspvReflectionArgumentStorageTexelBuffer:
                 case NonSemanticClspvReflectionArgumentSampler:
+                  if ((arg = arg_of (p, &ids, a)))
+                    {
+                      arg->kind
+                          = inst == NonSemanticClspvReflectionArgumentSampler
+                                ? METAL_ARG_SAMPLER
+                            : inst == NonSemanticClspvReflectionArgumentStorageImage
+                                    || inst == NonSemanticClspvReflectionArgumentStorageTexelBuffer
+                                ? METAL_ARG_STORAGE_IMAGE
+                                : METAL_ARG_IMAGE;
+                      arg->set = cval (&ids, a[2]);
+                      arg->binding = cval (&ids, a[3]);
+                    }
+                  set_info (arg, a, na, 4);
+                  break;
                 case NonSemanticClspvReflectionLiteralSampler:
-                  add_log (p, "Metal: images, samplers and pointer "
-                              "arguments are not supported yet\n", NULL);
+                  {
+                    metal_literal_sampler_t *grown = realloc (
+                        p->samplers, (p->nsamplers + 1) * sizeof *grown);
+
+                    if (!grown)
+                      {
+                        err = -1;
+                        break;
+                      }
+                    p->samplers = grown;
+                    p->samplers[p->nsamplers].set = cval (&ids, a[0]);
+                    p->samplers[p->nsamplers].binding = cval (&ids, a[1]);
+                    p->samplers[p->nsamplers].mask = cval (&ids, a[2]);
+                    p->nsamplers++;
+                    break;
+                  }
+                case NonSemanticClspvReflectionImageArgumentInfoChannelOrderPushConstant:
+                case NonSemanticClspvReflectionImageArgumentInfoChannelDataTypePushConstant:
+                case NonSemanticClspvReflectionNormalizedSamplerMaskPushConstant:
+                  {
+                    uint32_t off = cval (&ids, a[2]), size = cval (&ids, a[3]);
+
+                    if ((arg = arg_of (p, &ids, a)))
+                      {
+                        if (inst == NonSemanticClspvReflectionImageArgumentInfoChannelOrderPushConstant)
+                          arg->order_offset = off;
+                        else if (inst == NonSemanticClspvReflectionImageArgumentInfoChannelDataTypePushConstant)
+                          arg->type_offset = off;
+                        else
+                          arg->sampler_offset = off;
+                      }
+                    if (off + size > p->pc_size)
+                      p->pc_size = off + size;
+                    break;
+                  }
+                case NonSemanticClspvReflectionPrintfInfo:
+                  {
+                    metal_printf_t *grown = realloc (
+                        p->printfs, (p->nprintfs + 1) * sizeof *grown);
+                    const char *fmt = sval (&ids, a[1]);
+
+                    if (!grown || na < 2)
+                      {
+                        err = -1;
+                        break;
+                      }
+                    p->printfs = grown;
+                    metal_printf_t *pf = &p->printfs[p->nprintfs++];
+                    pf->id = cval (&ids, a[0]);
+                    pf->format = strdup (fmt ? fmt : "");
+                    pf->nsizes = na - 2;
+                    pf->sizes = calloc (pf->nsizes ? pf->nsizes : 1, 4);
+                    for (uint32_t i = 0; pf->sizes && i < pf->nsizes; i++)
+                      pf->sizes[i] = cval (&ids, a[2 + i]);
+                    break;
+                  }
+                case NonSemanticClspvReflectionArgumentPointerPushConstant:
+                  if ((arg = arg_of (p, &ids, a)))
+                    {
+                      arg->kind = METAL_ARG_POINTER;
+                      arg->offset = cval (&ids, a[2]);
+                      arg->size = cval (&ids, a[3]);
+                      if (arg->offset + arg->size > p->pc_size)
+                        p->pc_size = arg->offset + arg->size;
+                    }
+                  set_info (arg, a, na, 4);
+                  break;
+                case NonSemanticClspvReflectionConstantDataPointerPushConstant:
+                  {
+                    const char *hex = sval (&ids, a[2]);
+                    metal_const_t *grown = realloc (
+                        p->consts, (p->nconsts + 1) * sizeof *grown);
+                    uint32_t off = cval (&ids, a[0]), size = cval (&ids, a[1]);
+
+                    if (!grown || !hex)
+                      {
+                        err = -1;
+                        break;
+                      }
+                    p->consts = grown;
+                    metal_const_t *c = &p->consts[p->nconsts++];
+                    memset (c, 0, sizeof *c);
+                    c->pc_offset = off;
+                    c->size = strlen (hex) / 2;
+                    c->data = malloc (c->size ? c->size : 1);
+                    for (size_t b = 0; c->data && b < c->size; b++)
+                      ((unsigned char *)c->data)[b]
+                          = (unsigned char)(hexval (hex[2 * b]) << 4
+                                            | hexval (hex[2 * b + 1]));
+                    if (off + size > p->pc_size)
+                      p->pc_size = off + size;
+                    break;
+                  }
+                case NonSemanticClspvReflectionPrintfBufferPointerPushConstant:
+                  p->printf_pc_offset = cval (&ids, a[0]);
+                  p->printf_size = cval (&ids, a[2]);
+                  if (p->printf_pc_offset + cval (&ids, a[1]) > p->pc_size)
+                    p->pc_size = p->printf_pc_offset + cval (&ids, a[1]);
+                  break;
+                case NonSemanticClspvReflectionWorkgroupVariableSize:
+                  p->static_local_size += cval (&ids, a[1]);
+                  break;
+                case NonSemanticClspvReflectionPrintfBufferStorageBuffer:
+                  p->printf_set = cval (&ids, a[0]);
+                  p->printf_binding = cval (&ids, a[1]);
+                  p->printf_size = cval (&ids, a[2]);
+                  break;
+                case NonSemanticClspvReflectionArgumentPointerUniform:
+                  if ((arg = arg_of (p, &ids, a)))
+                    {
+                      arg->kind = METAL_ARG_POINTER;
+                      arg->in_buffer = 1;
+                      arg->set = cval (&ids, a[2]);
+                      arg->binding = cval (&ids, a[3]);
+                      arg->offset = cval (&ids, a[4]);
+                      arg->size = cval (&ids, a[5]);
+                    }
+                  set_info (arg, a, na, 6);
+                  break;
+                case NonSemanticClspvReflectionImageArgumentInfoChannelOrderUniform:
+                case NonSemanticClspvReflectionImageArgumentInfoChannelDataTypeUniform:
+                  add_log (p, "Metal: pointer arguments and image metadata in "
+                              "uniforms are not supported yet\n", NULL);
                   err = -1;
                   break;
                 }
@@ -341,84 +494,199 @@ done:
   return err;
 }
 
-/* each (set, binding) gets a Metal buffer slot, in order, below the push
-   constant slot */
-static int
+/* program-wide buffers get the first Metal slots: constant data, then the
+   printf buffer; each kernel numbers its own arguments after them */
+static uint32_t
 assign_slots (metal_program_t *p)
 {
-  struct
-  {
-    uint32_t set, binding, index;
-  } seen[METAL_MAX_BUFFER_INDEX + 1];
-  uint32_t nseen = 0;
+  uint32_t n = 0;
 
-#define SLOT(S, B, OUT)                                                       \
-  do                                                                          \
-    {                                                                         \
-      uint32_t i_;                                                            \
-      for (i_ = 0; i_ < nseen; i_++)                                          \
-        if (seen[i_].set == (S) && seen[i_].binding == (B))                   \
-          break;                                                              \
-      if (i_ == nseen)                                                        \
-        {                                                                     \
-          if (nseen > METAL_MAX_BUFFER_INDEX)                                 \
-            return -1;                                                        \
-          seen[nseen].set = (S);                                              \
-          seen[nseen].binding = (B);                                          \
-          seen[nseen].index = nseen;                                          \
-          nseen++;                                                            \
-        }                                                                     \
-      (OUT) = seen[i_].index;                                                 \
-    }                                                                         \
-  while (0)
-
-  for (uint32_t k = 0; k < p->nkernels; k++)
-    for (uint32_t a = 0; a < p->kernels[k].nargs; a++)
-      {
-        metal_arg_t *arg = &p->kernels[k].args[a];
-
-        if (arg->kind == METAL_ARG_BUFFER || arg->kind == METAL_ARG_POD_BUFFER)
-          SLOT (arg->set, arg->binding, arg->index);
-      }
   for (uint32_t c = 0; c < p->nconsts; c++)
-    SLOT (p->consts[c].set, p->consts[c].binding, p->consts[c].index);
-#undef SLOT
+    if (p->consts[c].pc_offset == UINT32_MAX)
+      p->consts[c].index = n++;
+  if (p->printf_size && p->printf_pc_offset == UINT32_MAX)
+    p->printf_index = n++;
+  return n;
+}
+
+/* whether the kernel's code uses (set, binding), as SPIRV-Cross sees it */
+static int
+is_active (spvc_compiler c, spvc_resources res, uint32_t set,
+           uint32_t binding)
+{
+  static const spvc_resource_type types[]
+      = { SPVC_RESOURCE_TYPE_STORAGE_BUFFER, SPVC_RESOURCE_TYPE_UNIFORM_BUFFER,
+          SPVC_RESOURCE_TYPE_SEPARATE_IMAGE, SPVC_RESOURCE_TYPE_STORAGE_IMAGE,
+          SPVC_RESOURCE_TYPE_SEPARATE_SAMPLERS };
+
+  for (size_t t = 0; t < sizeof types / sizeof types[0]; t++)
+    {
+      const spvc_reflected_resource *list;
+      size_t count = 0;
+
+      if (spvc_resources_get_resource_list_for_type (res, types[t], &list,
+                                                     &count)
+          != SPVC_SUCCESS)
+        continue;
+      for (size_t i = 0; i < count; i++)
+        if (spvc_compiler_get_decoration (c, list[i].id,
+                                          SpvDecorationDescriptorSet)
+                == set
+            && spvc_compiler_get_decoration (c, list[i].id,
+                                             SpvDecorationBinding)
+                   == binding)
+          return 1;
+    }
   return 0;
 }
 
-static void
-add_binding (spvc_compiler c, uint32_t set, uint32_t binding, uint32_t index)
+/* Metal slots for the arguments the kernel uses; the others get UINT32_MAX */
+static int
+assign_kernel_slots (metal_program_t *p, metal_kernel_t *k, spvc_compiler c,
+                     uint32_t first_buffer)
 {
-  spvc_msl_resource_binding b;
+  spvc_set active;
+  spvc_resources res;
+  uint32_t nbuf = first_buffer, ntex = 0, nsmp = 0;
 
-  spvc_msl_resource_binding_init (&b);
-  b.stage = SpvExecutionModelGLCompute;
-  b.desc_set = set;
-  b.binding = binding;
-  b.msl_buffer = index;
-  spvc_compiler_msl_add_resource_binding (c, &b);
+  if (spvc_compiler_get_active_interface_variables (c, &active)
+          != SPVC_SUCCESS
+      || spvc_compiler_create_shader_resources_for_active_variables (
+             c, &res, active)
+             != SPVC_SUCCESS)
+    return -1;
+
+  for (uint32_t a = 0; a < k->nargs; a++)
+    {
+      metal_arg_t *arg = &k->args[a];
+      uint32_t *n = NULL, max = 0;
+
+      switch (arg->kind)
+        {
+        case METAL_ARG_POINTER:
+          if (!arg->in_buffer)
+            continue;
+          /* fall through: it shares the plain arguments' buffer */
+        case METAL_ARG_BUFFER:
+        case METAL_ARG_POD_BUFFER:
+          n = &nbuf;
+          max = METAL_MAX_BUFFER_INDEX;
+          break;
+        case METAL_ARG_IMAGE:
+        case METAL_ARG_STORAGE_IMAGE:
+          n = &ntex;
+          max = METAL_MAX_TEXTURE_INDEX;
+          break;
+        case METAL_ARG_SAMPLER:
+          n = &nsmp;
+          max = METAL_MAX_SAMPLER_INDEX;
+          break;
+        default:
+          continue;
+        }
+      arg->index = UINT32_MAX;
+      if (!is_active (c, res, arg->set, arg->binding))
+        continue;
+      /* plain arguments share one buffer, at one slot */
+      uint32_t shared = UINT32_MAX;
+      for (uint32_t b = 0; b < a; b++)
+        if ((k->args[b].kind == METAL_ARG_POD_BUFFER
+             || (k->args[b].kind == METAL_ARG_POINTER && k->args[b].in_buffer))
+            && k->args[b].set == arg->set && k->args[b].binding == arg->binding
+            && k->args[b].index != UINT32_MAX)
+          shared = k->args[b].index;
+      if (shared != UINT32_MAX)
+        {
+          arg->index = shared;
+          continue;
+        }
+      if (*n > max)
+        {
+          add_log (p, "Metal: ", k->name);
+          add_log (p, " uses more buffers, images or samplers than Metal "
+                      "binds at once\n", NULL);
+          return -1;
+        }
+      arg->index = (*n)++;
+    }
+  return 0;
 }
 
-static int
-to_msl (metal_program_t *p)
+/* SPIRV-Cross keeps one binding per (set, binding) */
+typedef struct
 {
-  spvc_context ctx = NULL;
-  spvc_parsed_ir ir;
+  spvc_msl_resource_binding *b;
+  size_t n;
+} bindings_t;
+
+static int
+add_binding (bindings_t *list, uint32_t set, uint32_t binding, int kind,
+             uint32_t index)
+{
+  spvc_msl_resource_binding *b = NULL;
+
+  for (size_t i = 0; i < list->n; i++)
+    if (list->b[i].desc_set == set && list->b[i].binding == binding)
+      b = &list->b[i];
+  if (!b)
+    {
+      spvc_msl_resource_binding *grown
+          = realloc (list->b, (list->n + 1) * sizeof *grown);
+      if (!grown)
+        return -1;
+      list->b = grown;
+      b = &list->b[list->n++];
+      spvc_msl_resource_binding_init (b);
+      b->stage = SpvExecutionModelGLCompute;
+      b->desc_set = set;
+      b->binding = binding;
+    }
+  if (kind == METAL_ARG_IMAGE || kind == METAL_ARG_STORAGE_IMAGE)
+    b->msl_texture = index;
+  else if (kind == METAL_ARG_SAMPLER)
+    b->msl_sampler = index;
+  else
+    b->msl_buffer = index;
+  return 0;
+}
+
+/* the CLK_* sampler bits, which clspv's reflection uses too */
+static spvc_msl_sampler_address
+literal_address (uint32_t mask)
+{
+  switch (mask & 0x0e)
+    {
+    case 0x04:
+      return SPVC_MSL_SAMPLER_ADDRESS_CLAMP_TO_ZERO;
+    case 0x06:
+      return SPVC_MSL_SAMPLER_ADDRESS_REPEAT;
+    case 0x08:
+      return SPVC_MSL_SAMPLER_ADDRESS_MIRRORED_REPEAT;
+    default:
+      return SPVC_MSL_SAMPLER_ADDRESS_CLAMP_TO_EDGE;
+    }
+}
+
+/* SPIRV-Cross writes one entry point at a time, so each kernel gets its own
+   MSL from its own compiler */
+static int
+kernel_to_msl (metal_program_t *p, spvc_context ctx, spvc_parsed_ir ir,
+               metal_kernel_t *k, uint32_t first_buffer)
+{
   spvc_compiler c;
   spvc_compiler_options opts;
   const char *msl = NULL;
-  int err = -1;
+  bindings_t list = { 0 };
+  int bad = 0;
 
-  if (spvc_context_create (&ctx) != SPVC_SUCCESS)
-    return -1;
-
-  if (spvc_context_parse_spirv (ctx, p->spirv, p->spirv_words, &ir)
+  if (spvc_context_create_compiler (ctx, SPVC_BACKEND_MSL, ir,
+                                    SPVC_CAPTURE_MODE_COPY, &c)
           != SPVC_SUCCESS
-      || spvc_context_create_compiler (ctx, SPVC_BACKEND_MSL, ir,
-                                       SPVC_CAPTURE_MODE_TAKE_OWNERSHIP, &c)
+      || spvc_compiler_create_compiler_options (c, &opts) != SPVC_SUCCESS
+      || spvc_compiler_set_entry_point (c, k->name, SpvExecutionModelGLCompute)
              != SPVC_SUCCESS
-      || spvc_compiler_create_compiler_options (c, &opts) != SPVC_SUCCESS)
-    goto done;
+      || assign_kernel_slots (p, k, c, first_buffer))
+    return -1;
 
   spvc_compiler_options_set_uint (opts, SPVC_COMPILER_OPTION_MSL_VERSION,
                                   SPVC_MAKE_MSL_VERSION (3, 0, 0));
@@ -426,40 +694,95 @@ to_msl (metal_program_t *p)
                                   SPVC_MSL_PLATFORM_MACOS);
   spvc_compiler_options_set_bool (opts, SPVC_COMPILER_OPTION_MSL_ARGUMENT_BUFFERS,
                                   SPVC_FALSE);
+  spvc_compiler_options_set_bool (
+      opts, SPVC_COMPILER_OPTION_MSL_TEXTURE_BUFFER_NATIVE, SPVC_TRUE);
+  /* = {} on every local, in place of clspv's zeroing (see base_options):
+     Metal miscompiles reads of a private array it can't see written */
+  spvc_compiler_options_set_bool (
+      opts, SPVC_COMPILER_OPTION_FORCE_ZERO_INITIALIZED_VARIABLES, SPVC_TRUE);
   spvc_compiler_install_compiler_options (c, opts);
 
-  for (uint32_t k = 0; k < p->nkernels; k++)
-    for (uint32_t a = 0; a < p->kernels[k].nargs; a++)
-      {
-        metal_arg_t *arg = &p->kernels[k].args[a];
+  for (uint32_t a = 0; a < k->nargs; a++)
+    {
+      metal_arg_t *arg = &k->args[a];
 
-        if (arg->kind == METAL_ARG_BUFFER || arg->kind == METAL_ARG_POD_BUFFER)
-          add_binding (c, arg->set, arg->binding, arg->index);
-      }
+      if (arg->kind != METAL_ARG_UNUSED && arg->kind != METAL_ARG_POD_PUSH
+          && arg->kind != METAL_ARG_LOCAL && arg->index != UINT32_MAX
+          && (arg->kind != METAL_ARG_POINTER || arg->in_buffer))
+        bad |= add_binding (&list, arg->set, arg->binding,
+                            arg->kind == METAL_ARG_POINTER ? METAL_ARG_BUFFER
+                                                           : arg->kind,
+                            arg->index);
+    }
   for (uint32_t i = 0; i < p->nconsts; i++)
-    add_binding (c, p->consts[i].set, p->consts[i].binding,
-                 p->consts[i].index);
-  add_binding (c, SPVC_MSL_PUSH_CONSTANT_DESC_SET,
-               SPVC_MSL_PUSH_CONSTANT_BINDING, METAL_PUSH_BUFFER_INDEX);
+    if (p->consts[i].pc_offset == UINT32_MAX)
+      bad |= add_binding (&list, p->consts[i].set, p->consts[i].binding,
+                          METAL_ARG_BUFFER, p->consts[i].index);
+  if (p->printf_size && p->printf_pc_offset == UINT32_MAX)
+    bad |= add_binding (&list, p->printf_set, p->printf_binding,
+                        METAL_ARG_BUFFER, p->printf_index);
+  bad |= add_binding (&list, SPVC_MSL_PUSH_CONSTANT_DESC_SET,
+                      SPVC_MSL_PUSH_CONSTANT_BINDING, METAL_ARG_BUFFER,
+                      METAL_PUSH_BUFFER_INDEX);
+  for (size_t i = 0; i < list.n; i++)
+    spvc_compiler_msl_add_resource_binding (c, &list.b[i]);
+  free (list.b);
+  if (bad)
+    return -1;
+  for (uint32_t i = 0; i < p->nsamplers; i++)
+    {
+      uint32_t m = p->samplers[i].mask;
+      spvc_msl_constexpr_sampler cs;
+
+      spvc_msl_constexpr_sampler_init (&cs);
+      cs.coord = (m & 0x01)
+                     ? SPVC_MSL_SAMPLER_COORD_NORMALIZED
+                     : SPVC_MSL_SAMPLER_COORD_PIXEL;
+      cs.min_filter = cs.mag_filter
+          = (m & 0x30) == 0x20
+                ? SPVC_MSL_SAMPLER_FILTER_LINEAR
+                : SPVC_MSL_SAMPLER_FILTER_NEAREST;
+      cs.s_address = cs.t_address = cs.r_address = literal_address (m);
+      /* Metal refuses repeat with pixel coordinates, which OpenCL leaves
+         undefined */
+      if (cs.coord == SPVC_MSL_SAMPLER_COORD_PIXEL
+          && (cs.s_address == SPVC_MSL_SAMPLER_ADDRESS_REPEAT
+              || cs.s_address == SPVC_MSL_SAMPLER_ADDRESS_MIRRORED_REPEAT))
+        cs.s_address = cs.t_address = cs.r_address
+            = SPVC_MSL_SAMPLER_ADDRESS_CLAMP_TO_EDGE;
+      spvc_compiler_msl_remap_constexpr_sampler_by_binding (
+          c, p->samplers[i].set, p->samplers[i].binding, &cs);
+    }
 
   if (spvc_compiler_compile (c, &msl) != SPVC_SUCCESS)
     {
       add_log (p, "Metal: SPIRV-Cross: ",
                spvc_context_get_last_error_string (ctx));
-      goto done;
+      return -1;
     }
 
-  for (uint32_t k = 0; k < p->nkernels; k++)
-    {
-      const char *e = spvc_compiler_get_cleansed_entry_point_name (
-          c, p->kernels[k].name, SpvExecutionModelGLCompute);
+  const char *e = spvc_compiler_get_cleansed_entry_point_name (
+      c, k->name, SpvExecutionModelGLCompute);
+  k->entry = strdup (e ? e : k->name);
+  k->msl = strdup (msl);
+  return k->entry && k->msl ? 0 : -1;
+}
 
-      p->kernels[k].entry = strdup (e ? e : p->kernels[k].name);
-    }
-  p->msl = strdup (msl);
-  err = p->msl ? 0 : -1;
+static int
+to_msl (metal_program_t *p)
+{
+  spvc_context ctx = NULL;
+  spvc_parsed_ir ir;
+  int err = 0;
 
-done:
+  if (spvc_context_create (&ctx) != SPVC_SUCCESS)
+    return -1;
+  if (spvc_context_parse_spirv (ctx, p->spirv, p->spirv_words, &ir)
+      != SPVC_SUCCESS)
+    err = -1;
+  uint32_t first_buffer = assign_slots (p);
+  for (uint32_t k = 0; !err && k < p->nkernels; k++)
+    err = kernel_to_msl (p, ctx, ir, &p->kernels[k], first_buffer);
   spvc_context_destroy (ctx);
   return err;
 }
@@ -475,54 +798,124 @@ metal_program_free (metal_program_t *p)
           free (p->kernels[k].args[a].type_name);
         }
       free (p->kernels[k].name);
+      free (p->kernels[k].attributes);
       free (p->kernels[k].entry);
+      free (p->kernels[k].msl);
       free (p->kernels[k].args);
     }
   for (uint32_t c = 0; c < p->nconsts; c++)
     free (p->consts[c].data);
   free (p->kernels);
   free (p->consts);
+  free (p->samplers);
+  for (uint32_t i = 0; i < p->nprintfs; i++)
+    {
+      free (p->printfs[i].format);
+      free (p->printfs[i].sizes);
+    }
+  free (p->printfs);
   free (p->spirv);
-  free (p->msl);
   free (p->log);
   memset (p, 0, sizeof *p);
+}
+
+/* base options, then the program's, then extra. PoCL turns
+   -cl-denorms-are-zero into a clang flag, which clspv wants back. */
+static char *
+join_options (const char *options, const char *extra)
+{
+  const char *clang_dz = "-fdenormal-fp-math=positive-zero";
+  const char *cl_dz = "-cl-denorms-are-zero";
+  size_t len = strlen (base_options) + (options ? strlen (options) : 0)
+               + strlen (extra) + 3;
+  char *opts = malloc (len), *at;
+
+  if (!opts)
+    return NULL;
+  snprintf (opts, len, "%s %s %s", base_options, options ? options : "",
+            extra);
+  while ((at = strstr (opts, clang_dz)))
+    {
+      memcpy (at, cl_dz, strlen (cl_dz));
+      memmove (at + strlen (cl_dz), at + strlen (clang_dz),
+               strlen (at + strlen (clang_dz)) + 1);
+    }
+  return opts;
+}
+
+/* runs clspv and keeps its log in log_out (when given) */
+static int
+run_clspv (unsigned n, const char *const *inputs, const size_t *sizes,
+           const metal_headers_t *h, const char *options, const char *extra,
+           void **out, size_t *out_size, metal_program_t *log_to,
+           char **log_out)
+{
+  char *opts = join_options (options, extra), *log = NULL;
+  int e;
+
+  if (!opts)
+    return -1;
+  e = metal_clspv (n, inputs, sizes, h ? h->n : 0, h ? h->names : NULL,
+                   h ? h->sources : NULL, opts, out, out_size, &log);
+  free (opts);
+  if (log && log[0] && log_to)
+    add_log (log_to, log, NULL);
+  if (log_out)
+    *log_out = log;
+  else
+    free (log);
+  return e;
 }
 
 int
 metal_compile (const char *source, const char *options, metal_program_t *p)
 {
   size_t size = strlen (source);
-  char *bin = NULL, *log = NULL;
+  void *bin = NULL;
   size_t bin_size = 0;
-  size_t olen = strlen (base_options) + (options ? strlen (options) : 0) + 2;
-  char *opts = malloc (olen);
 
-  if (!opts)
-    return -1;
-  snprintf (opts, olen, "%s %s", base_options, options ? options : "");
-
-  ClspvError e = clspvCompileFromSourcesString (1, &size, &source, opts, &bin,
-                                                &bin_size, &log);
-  free (opts);
-
-  if (log && log[0])
-    add_log (p, log, NULL);
-
-  if (e != CLSPV_SUCCESS || !bin || bin_size % 4)
+  if (run_clspv (1, &source, &size, NULL, options, "", &bin, &bin_size, p,
+                 NULL))
     {
-      clspvFreeOutputBuildObjs (bin, log);
+      free (bin);
       return -1;
     }
+  int e = metal_compile_spirv (bin, bin_size / 4, p);
+  free (bin);
+  return e;
+}
 
-  p->spirv = malloc (bin_size);
-  p->spirv_words = bin_size / 4;
-  if (p->spirv)
-    memcpy (p->spirv, bin, bin_size);
-  clspvFreeOutputBuildObjs (bin, log);
+int
+metal_compile_object (const char *source, const char *options,
+                      const metal_headers_t *headers, void **bc,
+                      size_t *bc_size, char **log)
+{
+  size_t size = strlen (source);
+
+  return run_clspv (1, &source, &size, headers, options, "--output-format=bc",
+                    bc, bc_size, NULL, log);
+}
+
+int
+metal_link (unsigned n, const void *const *bcs, const size_t *sizes,
+            const char *options, int library, void **out, size_t *out_size,
+            char **log)
+{
+  return run_clspv (n, (const char *const *)bcs, sizes, NULL, options,
+                    library ? "-x ir --output-format=bc" : "-x ir", out,
+                    out_size, NULL, log);
+}
+
+int
+metal_compile_spirv (const uint32_t *words, size_t nwords, metal_program_t *p)
+{
+  p->spirv = malloc (nwords * 4);
   if (!p->spirv)
     return -1;
+  memcpy (p->spirv, words, nwords * 4);
+  p->spirv_words = nwords;
 
-  if (reflect (p) || assign_slots (p) || to_msl (p))
+  if (reflect (p) || to_msl (p))
     return -1;
   return 0;
 }

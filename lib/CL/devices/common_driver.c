@@ -780,6 +780,16 @@ pocl_driver_build_binary (cl_program program, cl_uint device_i,
   else /* has program->binaries or SPIR-V, but not poclbinary */
     {
       assert (program->binaries[device_i] || program->program_il);
+#ifdef __APPLE__
+      if (program->binaries[device_i]
+          && pocl_is_apple_bitcode ((char *)program->binaries[device_i],
+                                    program->binary_sizes[device_i]))
+        {
+          int e = pocl_llvm_apple_to_device (program, device_i);
+          if (e != CL_SUCCESS)
+            return e;
+        }
+#endif
       int err = pocl_llvm_convert_and_link_ir (program, device_i,
                                                link_builtin_lib, spir_build);
       if (err != CL_SUCCESS)
@@ -924,6 +934,12 @@ pocl_driver_supports_binary (cl_device_id device, size_t length,
   if (device->llvm_target_triplet
       && pocl_bitcode_is_triple (binary, length, device->llvm_target_triplet))
     return 1;
+
+#ifdef __APPLE__
+  /* kernels Apple's openclc compiled for its GPU */
+  if (device->llvm_target_triplet && pocl_is_apple_bitcode (binary, length))
+    return 1;
+#endif
 
   return 0;
 #else

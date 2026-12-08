@@ -221,10 +221,10 @@ POname(clGetPlatformInfo)(cl_platform_id   platform,
 
     case CL_PLATFORM_NAME:
       POCL_RETURN_GETINFO_STR (pocl_get_string_option (
-        "POCL_PLATFORM_NAME_OVERRIDE", "Portable Computing Language"));
+        "POCL_PLATFORM_NAME_OVERRIDE", POCL_PLATFORM_NAME));
 
     case CL_PLATFORM_VENDOR:
-      POCL_RETURN_GETINFO_STR("The pocl project");
+      POCL_RETURN_GETINFO_STR (POCL_PLATFORM_VENDOR);
 
     case CL_PLATFORM_EXTENSIONS:
       {
