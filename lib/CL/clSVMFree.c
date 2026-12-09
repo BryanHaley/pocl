@@ -64,12 +64,14 @@ POname(clSVMFree)(cl_context context,
       return;
     }
 
+  cl_device_id allocdev
+      = item->svm_allocdev ? item->svm_allocdev : context->svm_allocdev;
   POname (clReleaseMemObject) (item->shadow_cl_mem);
   POCL_MEM_FREE (item);
 
   POname (clReleaseContext) (context);
 
-  context->svm_allocdev->ops->svm_free (context->svm_allocdev, svm_pointer);
+  allocdev->ops->svm_free (allocdev, svm_pointer);
 
   POCL_ATOMIC_DEC (svm_buffer_c);
 }

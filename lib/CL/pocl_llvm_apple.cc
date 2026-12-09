@@ -591,7 +591,12 @@ pocl_is_apple_bitcode (const char *bc, size_t size)
     return 0;
   memcpy (&magic, bc, 4);
   memcpy (&cputype, bc + 16, 4);
-  return magic == 0x0B17C0DE && cputype == 0xFFFFFFFF;
+  if (magic != 0x0B17C0DE || cputype != 0xFFFFFFFF)
+    return 0;
+  /* LLVM wraps other bitcode the same way, PoCL's own CPU kernels included */
+  auto Triple = getBitcodeTargetTriple (
+      MemoryBufferRef (StringRef (bc, size), ""));
+  return Triple && StringRef (*Triple).starts_with ("gpu_");
 }
 
 static int

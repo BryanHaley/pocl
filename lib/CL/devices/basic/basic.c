@@ -949,11 +949,11 @@ pocl_basic_get_subgroup_info_ext (cl_device_id device,
                                   size_t *param_value_size_ret)
 {
   /* The SG size is the size required with the intel_reqd_sub_group_size
-     kernel attribute, otherwise WG_x. This must be kept in sync with the
+     kernel attribute, otherwise 1. This must be kept in sync with the
      device-side implementation in lib/kernel/subgroups.cl. */
   size_t sg_size = kernel->meta->reqd_sub_group_size;
-  if (sg_size == 0 && input_value != NULL && input_value_size >= sizeof (size_t))
-    sg_size = ((size_t *)input_value)[0];
+  if (sg_size == 0)
+    sg_size = 1;
 
   switch (param_name)
     {
@@ -980,12 +980,9 @@ pocl_basic_get_subgroup_info_ext (cl_device_id device,
         POCL_RETURN_ERROR_ON ((input_value == NULL), CL_INVALID_VALUE,
                               "SG size wish not given.");
         size_t n_wish = *(size_t *)input_value;
-        /* For now assume SG == WG_x and the simplest way of looping only at
-           y dimension. Use magic number 32 as the preferred SG size for now.
-         */
+        /* one work-item per sub-group */
         size_t nd[3];
-        if (n_wish > device->max_num_sub_groups
-            || (n_wish > 1 && param_value_size / sizeof (size_t) == 1))
+        if (n_wish > device->max_num_sub_groups)
           {
             nd[0] = nd[1] = nd[2] = 0;
             POCL_RETURN_GETINFO_ARRAY (size_t,
@@ -993,8 +990,8 @@ pocl_basic_get_subgroup_info_ext (cl_device_id device,
           }
         else
           {
-            nd[0] = device->max_work_group_size / n_wish;
-            nd[1] = n_wish;
+            nd[0] = n_wish;
+            nd[1] = 1;
             nd[2] = 1;
             POCL_RETURN_GETINFO_ARRAY (size_t,
                                        param_value_size / sizeof (size_t), nd);

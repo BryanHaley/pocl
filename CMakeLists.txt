@@ -1915,6 +1915,13 @@ set(HOST_DEVICE_EXTENSIONS "${HOST_DEVICE_EXTENSIONS} \
 #   not upstreamed. Removing this extension from conformance-enabled build
 #   is required for PoCL CPU device pass the official upstream OpenCL-CTS.
 
+# the sub-group extensions OpenCL 3.1 requires; they pass the CTS
+if(NOT HOST_DEVICE_EXTENSIONS MATCHES "cl_khr_subgroup_rotate")
+  set(HOST_DEVICE_EXTENSIONS "${HOST_DEVICE_EXTENSIONS} \
+cl_khr_subgroup_extended_types cl_khr_subgroup_shuffle \
+cl_khr_subgroup_shuffle_relative cl_khr_subgroup_rotate")
+endif()
+
 if(HOST_DEVICE_EXTENSIONS MATCHES "cl_khr_subgroup")
   set(HOST_DEVICE_FEATURES "${HOST_DEVICE_FEATURES} __opencl_c_subgroups")
 endif()

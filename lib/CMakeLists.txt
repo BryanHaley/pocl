@@ -61,7 +61,8 @@ add_subdirectory("CL")
 # must be after adding lib/CL subdir b/c of libpocl target,
 # but before poclu & examples & tests (they need these variables)
 
-if(ENABLE_ICD)
+# without a loader to link to, tools link to PoCL itself
+if(ENABLE_ICD AND OPENCL_LIBRARIES)
 
   # -pthread makes gdb happier when debugging tests
   set(OPENCL_LIBS "${PTHREAD_LIBRARY};${OPENCL_LIBRARIES}")

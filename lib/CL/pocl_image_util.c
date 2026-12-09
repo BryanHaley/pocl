@@ -241,8 +241,8 @@ pocl_get_image_information (cl_channel_order ch_order,
     *elem_size_out = 0;
 
   /* channels TODO: verify num of channels*/
-  if (ch_order == CL_RGB || ch_order == CL_RGBx || ch_order == CL_R || 
-      ch_order == CL_Rx || ch_order == CL_A)
+  if (ch_order == CL_RGB || ch_order == CL_RGBx || ch_order == CL_R ||
+      ch_order == CL_Rx || ch_order == CL_A || ch_order == CL_DEPTH)
     {
       *channels_out = 1;
     }

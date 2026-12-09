@@ -68,9 +68,30 @@ return 10000;
 #endif
 }
 
+#ifdef __APPLE__
+#include <mach/mach_time.h>
+#endif
+
 uint64_t pocl_gettimemono_ns() {
 
-#ifdef HAVE_CLOCK_GETTIME
+#if defined(__APPLE__)
+  /* nanoseconds; clock_gettime and the calendar clock below have
+     microsecond steps */
+  static mach_timebase_info_data_t tb;
+  static uint64_t last;
+  if (tb.denom == 0)
+    mach_timebase_info (&tb);
+  /* the clock ticks every 42 ns; calls in a row still get later times, as
+     OpenCL's profiling order expects */
+  uint64_t now = mach_absolute_time () * tb.numer / tb.denom;
+  uint64_t prev = __atomic_load_n (&last, __ATOMIC_RELAXED);
+  uint64_t next;
+  do
+    next = now > prev ? now : prev + 1;
+  while (!__atomic_compare_exchange_n (&last, &prev, next, 1,
+                                       __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+  return next;
+#elif defined(HAVE_CLOCK_GETTIME)
   struct timespec timespec;
 # ifdef CLOCK_MONOTONIC_RAW /* Linux */
   clock_gettime(CLOCK_MONOTONIC_RAW, &timespec);
@@ -85,7 +106,7 @@ uint64_t pocl_gettimemono_ns() {
   return (((uint64_t)timespec.tv_sec * 1000000000UL) + timespec.tv_nsec);
 
 
-#elif defined(__APPLE__)
+#elif 0
   clock_serv_t cclock;
   mach_timespec_t mts;
   host_get_clock_service(mach_host_self(), CALENDAR_CLOCK, &cclock);

@@ -48,6 +48,8 @@ struct _pocl_raw_ptr
   cl_device_id device;
 
   size_t size;
+  /* The device that allocated an SVM pointer, which frees it. */
+  cl_device_id svm_allocdev;
   /* A cl_mem for internal bookkeeping and implicit buffer migration. */
   cl_mem shadow_cl_mem;
 

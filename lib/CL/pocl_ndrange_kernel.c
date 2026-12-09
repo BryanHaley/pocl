@@ -31,6 +31,24 @@
 
 #include <assert.h>
 
+/* OpenCL C 2.0 and later allow a last, smaller work-group in a dimension,
+   on devices that say so, unless the program was built to rule it out */
+static int
+pocl_non_uniform_allowed (cl_device_id dev, cl_kernel kernel)
+{
+  const char *o = kernel->program->compiler_options;
+
+  if (!dev->non_uniform_work_group_support)
+    return 0;
+  if (kernel->program->uniform_work_group_size)
+    return 0;
+  if (kernel->program->program_il)
+    return 1;
+  return o
+         && (strstr (o, "-cl-std=CL2.") || strstr (o, "-cl-std=CL3.")
+             || strstr (o, "-cl-std=cl2.") || strstr (o, "-cl-std=cl3."));
+}
+
 cl_int
 pocl_kernel_calc_wg_size (cl_device_id dev, cl_kernel kernel,
                           unsigned device_i,
@@ -144,16 +162,15 @@ pocl_kernel_calc_wg_size (cl_device_id dev, cl_kernel kernel,
             (local_z > max_local_z), CL_INVALID_WORK_ITEM_SIZE,
             "local_work_size.z > device's max_workitem_sizes[2]\n");
 
-      /* TODO For full 2.x conformance the 'local must divide global'
-       * requirement will have to be limited to the cases of kernels compiled
-       * with the -cl-uniform-work-group-size option
-       */
-      POCL_RETURN_ERROR_COND ((global_x % local_x != 0),
-                              CL_INVALID_WORK_GROUP_SIZE);
-      POCL_RETURN_ERROR_COND ((global_y % local_y != 0),
-                              CL_INVALID_WORK_GROUP_SIZE);
-      POCL_RETURN_ERROR_COND ((global_z % local_z != 0),
-                              CL_INVALID_WORK_GROUP_SIZE);
+      if (!pocl_non_uniform_allowed (dev, kernel))
+        {
+          POCL_RETURN_ERROR_COND ((global_x % local_x != 0),
+                                  CL_INVALID_WORK_GROUP_SIZE);
+          POCL_RETURN_ERROR_COND ((global_y % local_y != 0),
+                                  CL_INVALID_WORK_GROUP_SIZE);
+          POCL_RETURN_ERROR_COND ((global_z % local_z != 0),
+                                  CL_INVALID_WORK_GROUP_SIZE);
+        }
     }
 
   if (dev->ops->verify_ndrange_sizes)
@@ -229,11 +246,6 @@ pocl_kernel_calc_wg_size (cl_device_id dev, cl_kernel kernel,
   assert (local_y <= max_local_y);
   assert (local_z <= max_local_z);
 
-  /* See TODO above for 'local must divide global' */
-  assert (global_x % local_x == 0);
-  assert (global_y % local_y == 0);
-  assert (global_z % local_z == 0);
-
 SKIP_WG_SIZE_CALCULATION:
   local_size[0] = local_x;
   local_size[1] = local_y;
@@ -241,9 +253,10 @@ SKIP_WG_SIZE_CALCULATION:
   global_offset[0] = offset_x;
   global_offset[1] = offset_y;
   global_offset[2] = offset_z;
-  num_groups[0] = global_x / local_x;
-  num_groups[1] = global_y / local_y;
-  num_groups[2] = global_z / local_z;
+  /* the last group in a dimension may be smaller */
+  num_groups[0] = (global_x + local_x - 1) / local_x;
+  num_groups[1] = (global_y + local_y - 1) / local_y;
+  num_groups[2] = (global_z + local_z - 1) / local_z;
 
   return CL_SUCCESS;
 }
@@ -657,6 +670,12 @@ pocl_ndrange_kernel_common (cl_command_buffer_khr command_buffer,
   c->command.run.pc.global_offset[0] = offset[0];
   c->command.run.pc.global_offset[1] = offset[1];
   c->command.run.pc.global_offset[2] = offset[2];
+  for (unsigned i = 0; i < 3; i++)
+    {
+      size_t g = i < work_dim && global_work_size ? global_work_size[i] : 1;
+      c->command.run.global_size[i]
+          = num_groups[i] * local[i] != g && local[i] ? g : 0;
+    }
 
   errcode = POname (clRetainKernel) (kernel);
   if (errcode != CL_SUCCESS)

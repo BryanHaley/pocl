@@ -42,14 +42,23 @@
    -no-zero-allocas because Metal's compiler loses later stores to a private
    array of 256 bytes or more that was zeroed one element at a time;
    -physical-storage-buffers passes buffers as 64-bit addresses, so pointers
-   work as in C: NULL, pointer arithmetic, any number of buffers */
+   work as in C: NULL, pointer arithmetic, any number of buffers;
+   -rewrite-packed-structs makes packed structs bytes, as Metal can't store a
+   word at an unaligned address; SPIR-V 1.5 for sub-group operations;
+   -svm-arena moves SVM pointers to their GPU addresses */
+/* MSL 3.2 where the OS has it, for atomic_thread_fence: before it a memory
+   fence had to be a threadgroup barrier */
+int metal_msl_minor = 0;
+const char *metal_clspv_features = METAL_CLSPV_FEATURES;
+
 static const char *base_options
-    = "-cl-std=CL1.2 -inline-entry-points -global-offset -pod-ubo "
+    = "-inline-entry-points -global-offset -pod-ubo "
       "-std430-ubo-layout "
       "-cl-single-precision-constant "
       "-cl-kernel-arg-info -long-vector -work-dim -enable-printf "
       "-printf-buffer-size=1048576 -fp64=0 -no-zero-allocas "
-      "-physical-storage-buffers -arch=spir64 -module-constants-in-storage-buffer";
+      "-physical-storage-buffers -arch=spir64 -module-constants-in-storage-buffer "
+      "-rewrite-packed-structs -spv-version=1.5 -svm-arena";
 
 static void
 add_log (metal_program_t *p, const char *a, const char *b)
@@ -145,6 +154,9 @@ reflect (metal_program_t *p)
   for (int i = 0; i < 3; i++)
     p->wg_spec[i] = p->off_spec[i] = UINT32_MAX;
   p->dim_spec = UINT32_MAX;
+  p->sg_spec = UINT32_MAX;
+  p->vars_pc_offset = UINT32_MAX;
+  p->svm_pc_offset = UINT32_MAX;
   p->printf_pc_offset = UINT32_MAX;
 
   /* names and constants, then kernels, then what refers to kernels */
@@ -265,6 +277,48 @@ reflect (metal_program_t *p)
                 case NonSemanticClspvReflectionSpecConstantGlobalOffset:
                   for (int d = 0; d < 3; d++)
                     p->off_spec[d] = cval (&ids, a[d]);
+                  break;
+                case NonSemanticClspvReflectionProgramScopeVariablePointerPushConstant:
+                  {
+                    /* Size is the buffer's; Data stops at its last
+                       non-zero byte */
+                    const char *hex = sval (&ids, a[2]);
+                    size_t n = hex ? strlen (hex) / 2 : 0;
+
+                    p->vars_pc_offset = cval (&ids, a[0]);
+                    if (p->vars_pc_offset + 8 > p->pc_size)
+                      p->pc_size = p->vars_pc_offset + 8;
+                    p->vars_size = cval (&ids, a[1]) > n ? cval (&ids, a[1]) : n;
+                    p->vars_data = calloc (1, p->vars_size ? p->vars_size : 1);
+                    for (size_t b = 0; p->vars_data && b < n; b++)
+                      p->vars_data[b]
+                          = (unsigned char)(hexval (hex[2 * b]) << 4
+                                            | hexval (hex[2 * b + 1]));
+                    break;
+                  }
+                case NonSemanticClspvReflectionProgramScopeVariablePointerRelocation:
+                  {
+                    uint32_t *grown = realloc (
+                        p->vars_relocs, (p->nvars_relocs + 1) * 2 * sizeof *grown);
+
+                    if (!grown)
+                      {
+                        err = -1;
+                        break;
+                      }
+                    p->vars_relocs = grown;
+                    grown[2 * p->nvars_relocs] = cval (&ids, a[0]);
+                    grown[2 * p->nvars_relocs + 1] = cval (&ids, a[1]);
+                    p->nvars_relocs++;
+                    break;
+                  }
+                case 1000: /* clspv -svm-arena: the arena's push constant */
+                  p->svm_pc_offset = cval (&ids, a[0]);
+                  if (p->svm_pc_offset + 32 > p->pc_size)
+                    p->pc_size = p->svm_pc_offset + 32;
+                  break;
+                case NonSemanticClspvReflectionSpecConstantSubgroupMaxSize:
+                  p->sg_spec = cval (&ids, a[0]);
                   break;
                 case NonSemanticClspvReflectionSpecConstantWorkDim:
                   p->dim_spec = cval (&ids, a[0]);
@@ -669,6 +723,80 @@ literal_address (uint32_t mask)
 
 /* SPIRV-Cross writes one entry point at a time, so each kernel gets its own
    MSL from its own compiler */
+/* Metal's SIMD-group and quad-group functions take 32-bit types only: 64-bit
+   values move as two halves, and reductions and scans go lane by lane over
+   the active ones */
+static const char simd64[] =
+  "#define SPV64_MOVE(F) \\\n"
+  "inline ulong F(ulong v, ushort a) { return as_type<ulong>(F(as_type<uint2>(v), a)); } \\\n"
+  "inline long F(long v, ushort a) { return as_type<long>(F(as_type<uint2>(v), a)); } \\\n"
+  "template<typename T, uint N, typename = enable_if_t<sizeof(T) == 8>> \\\n"
+  "inline vec<T, N> F(vec<T, N> v, ushort a) { vec<T, N> r; for (uint i = 0; i < N; i++) r[i] = F(v[i], a); return r; }\n"
+  "SPV64_MOVE(simd_broadcast)\n"
+  "SPV64_MOVE(simd_shuffle)\n"
+  "SPV64_MOVE(simd_shuffle_xor)\n"
+  "SPV64_MOVE(simd_shuffle_up)\n"
+  "SPV64_MOVE(simd_shuffle_down)\n"
+  "SPV64_MOVE(simd_shuffle_rotate_up)\n"
+  "SPV64_MOVE(simd_shuffle_rotate_down)\n"
+  "inline ulong simd_broadcast_first(ulong v) { return as_type<ulong>(simd_broadcast_first(as_type<uint2>(v))); }\n"
+  "inline long simd_broadcast_first(long v) { return as_type<long>(simd_broadcast_first(as_type<uint2>(v))); }\n"
+  "template<typename T, uint N, typename = enable_if_t<sizeof(T) == 8>>\n"
+  "inline vec<T, N> simd_broadcast_first(vec<T, N> v) { vec<T, N> r; for (uint i = 0; i < N; i++) r[i] = simd_broadcast_first(v[i]); return r; }\n"
+  "#define SPV64_LANES(T, R, INIT, OP, COND) \\\n"
+  "  T r = INIT; ulong m = (ulong)(simd_vote::vote_t)simd_active_threads_mask(); \\\n"
+  "  ushort me = simd_prefix_exclusive_sum((ushort)1), k = 0; (void)me; \\\n"
+  "  for (ushort l = 0; l < 64; l++) if ((m >> l) & 1) { T x = simd_broadcast(v, l); if (COND) r = OP; k++; } \\\n"
+  "  return R;\n"
+  "#define SPV64_ARITH(F, INIT, OP) \\\n"
+  "inline ulong simd_##F(ulong v) { SPV64_LANES(ulong, r, INIT, OP, true) } \\\n"
+  "inline long simd_##F(long v) { SPV64_LANES(long, r, INIT, OP, true) } \\\n"
+  "inline ulong simd_prefix_inclusive_##F(ulong v) { SPV64_LANES(ulong, r, INIT, OP, k <= me) } \\\n"
+  "inline long simd_prefix_inclusive_##F(long v) { SPV64_LANES(long, r, INIT, OP, k <= me) } \\\n"
+  "inline ulong simd_prefix_exclusive_##F(ulong v) { SPV64_LANES(ulong, r, INIT, OP, k < me) } \\\n"
+  "inline long simd_prefix_exclusive_##F(long v) { SPV64_LANES(long, r, INIT, OP, k < me) }\n"
+  "SPV64_ARITH(sum, 0, r + x)\n"
+  "SPV64_ARITH(product, 1, r * x)\n"
+  "SPV64_ARITH(and, v | ~v, r & x)\n"
+  "SPV64_ARITH(or, 0, r | x)\n"
+  "SPV64_ARITH(xor, 0, r ^ x)\n"
+  "inline ulong simd_min(ulong v) { SPV64_LANES(ulong, r, ~0ul, x < r ? x : r, true) }\n"
+  "inline long simd_min(long v) { SPV64_LANES(long, r, 0x7fffffffffffffffl, x < r ? x : r, true) }\n"
+  "inline ulong simd_max(ulong v) { SPV64_LANES(ulong, r, 0, x > r ? x : r, true) }\n"
+  "inline long simd_max(long v) { SPV64_LANES(long, r, -0x7fffffffffffffffl - 1, x > r ? x : r, true) }\n"
+  "SPV64_MOVE(quad_broadcast)\n"
+  "#define SPV64_QUAD(F, INIT, OP) \\\n"
+  "inline ulong quad_##F(ulong v) { ulong r = INIT; uint m = (uint)(quad_vote::vote_t)quad_active_threads_mask(); \\\n"
+  "  for (ushort l = 0; l < 4; l++) if ((m >> l) & 1) { ulong x = quad_broadcast(v, l); r = OP; } return r; } \\\n"
+  "inline long quad_##F(long v) { return as_type<long>(quad_##F(as_type<ulong>(v))); }\n"
+  "SPV64_QUAD(sum, 0, r + x)\n"
+  "SPV64_QUAD(product, 1, r * x)\n"
+  "SPV64_QUAD(and, ~0ul, r & x)\n"
+  "SPV64_QUAD(or, 0, r | x)\n"
+  "SPV64_QUAD(xor, 0, r ^ x)\n"
+  "inline ulong quad_min(ulong v) { ulong r = ~0ul; uint m = (uint)(quad_vote::vote_t)quad_active_threads_mask(); for (ushort l = 0; l < 4; l++) if ((m >> l) & 1) { ulong x = quad_broadcast(v, l); r = x < r ? x : r; } return r; }\n"
+  "inline ulong quad_max(ulong v) { ulong r = 0; uint m = (uint)(quad_vote::vote_t)quad_active_threads_mask(); for (ushort l = 0; l < 4; l++) if ((m >> l) & 1) { ulong x = quad_broadcast(v, l); r = x > r ? x : r; } return r; }\n"
+  "inline long quad_min(long v) { long r = 0x7fffffffffffffffl; uint m = (uint)(quad_vote::vote_t)quad_active_threads_mask(); for (ushort l = 0; l < 4; l++) if ((m >> l) & 1) { long x = quad_broadcast(v, l); r = x < r ? x : r; } return r; }\n"
+  "inline long quad_max(long v) { long r = -0x7fffffffffffffffl - 1; uint m = (uint)(quad_vote::vote_t)quad_active_threads_mask(); for (ushort l = 0; l < 4; l++) if ((m >> l) & 1) { long x = quad_broadcast(v, l); r = x > r ? x : r; } return r; }\n";
+
+/* the helpers above, after SPIRV-Cross's "using namespace metal;", when a
+   kernel uses SIMD-group or quad-group functions and 64-bit integers */
+static char *
+with_simd64 (const char *msl)
+{
+  const char *at = strstr (msl, "using namespace metal;\n");
+  char *out;
+
+  if (!at || !(strstr (msl, "simd_") || strstr (msl, "quad_"))
+      || !strstr (msl, "long"))
+    return strdup (msl);
+  at += strlen ("using namespace metal;\n");
+  out = malloc (strlen (msl) + sizeof simd64 + 1);
+  if (out)
+    sprintf (out, "%.*s%s%s", (int)(at - msl), msl, simd64, at);
+  return out;
+}
+
 static int
 kernel_to_msl (metal_program_t *p, spvc_context ctx, spvc_parsed_ir ir,
                metal_kernel_t *k, uint32_t first_buffer)
@@ -689,7 +817,7 @@ kernel_to_msl (metal_program_t *p, spvc_context ctx, spvc_parsed_ir ir,
     return -1;
 
   spvc_compiler_options_set_uint (opts, SPVC_COMPILER_OPTION_MSL_VERSION,
-                                  SPVC_MAKE_MSL_VERSION (3, 0, 0));
+                                  SPVC_MAKE_MSL_VERSION (3, metal_msl_minor, 0));
   spvc_compiler_options_set_uint (opts, SPVC_COMPILER_OPTION_MSL_PLATFORM,
                                   SPVC_MSL_PLATFORM_MACOS);
   spvc_compiler_options_set_bool (opts, SPVC_COMPILER_OPTION_MSL_ARGUMENT_BUFFERS,
@@ -764,7 +892,7 @@ kernel_to_msl (metal_program_t *p, spvc_context ctx, spvc_parsed_ir ir,
   const char *e = spvc_compiler_get_cleansed_entry_point_name (
       c, k->name, SpvExecutionModelGLCompute);
   k->entry = strdup (e ? e : k->name);
-  k->msl = strdup (msl);
+  k->msl = with_simd64 (msl);
   return k->entry && k->msl ? 0 : -1;
 }
 
@@ -807,6 +935,8 @@ metal_program_free (metal_program_t *p)
     free (p->consts[c].data);
   free (p->kernels);
   free (p->consts);
+  free (p->vars_data);
+  free (p->vars_relocs);
   free (p->samplers);
   for (uint32_t i = 0; i < p->nprintfs; i++)
     {
@@ -820,20 +950,29 @@ metal_program_free (metal_program_t *p)
 }
 
 /* base options, then the program's, then extra. PoCL turns
-   -cl-denorms-are-zero into a clang flag, which clspv wants back. */
+   -cl-denorms-are-zero into a clang flag, which clspv wants back.
+   OpenCL C 1.2 unless the program asks for another; 3.x gets the device's
+   features. */
 static char *
 join_options (const char *options, const char *extra)
 {
   const char *clang_dz = "-fdenormal-fp-math=positive-zero";
   const char *cl_dz = "-cl-denorms-are-zero";
+  const char *std = options && strstr (options, "-cl-std=") ? "" : "-cl-std=CL1.2";
+  char features[512] = "";
+  char *at;
+
+  if (options && (strstr (options, "-cl-std=CL3.") || strstr (options, "-cl-std=cl3.")))
+    snprintf (features, sizeof features, "--enable-feature-macros=%s",
+              metal_clspv_features);
   size_t len = strlen (base_options) + (options ? strlen (options) : 0)
-               + strlen (extra) + 3;
-  char *opts = malloc (len), *at;
+               + strlen (extra) + strlen (std) + strlen (features) + 5;
+  char *opts = malloc (len);
 
   if (!opts)
     return NULL;
-  snprintf (opts, len, "%s %s %s", base_options, options ? options : "",
-            extra);
+  snprintf (opts, len, "%s %s %s %s %s", base_options, std, features,
+            options ? options : "", extra);
   while ((at = strstr (opts, clang_dz)))
     {
       memcpy (at, cl_dz, strlen (cl_dz));
