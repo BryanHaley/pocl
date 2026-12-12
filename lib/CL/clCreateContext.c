@@ -148,6 +148,21 @@ POname(clCreateContext)(const cl_context_properties * properties,
   cl_platform_id platform;
   POname (clGetPlatformIDs) (1, &platform, NULL);
 
+  /* it also sets up the lock below, when this is the first call */
+  int init_err = pocl_init_devices (platform);
+
+  /* Apple's OpenCL takes the GL share group's device when given none */
+  for (const cl_context_properties *p = properties;
+       devices == NULL && num_devices == 0 && init_err == CL_SUCCESS && p && p[0];
+       p += 2)
+    if (p[0] == 0x10000000) /* CL_CONTEXT_PROPERTY_USE_CGL_SHAREGROUP_APPLE */
+      {
+        num_devices = pocl_get_device_type_count (CL_DEVICE_TYPE_GPU);
+        cl_device_id *gpus = alloca ((num_devices ? num_devices : 1) * sizeof (cl_device_id));
+        pocl_get_devices (CL_DEVICE_TYPE_GPU, gpus, num_devices);
+        devices = gpus;
+      }
+
   POCL_LOCK (pocl_context_handling_lock);
 
 #ifdef ENABLE_LLVM
@@ -158,7 +173,7 @@ POname(clCreateContext)(const cl_context_properties * properties,
 
   POCL_GOTO_ERROR_COND((pfn_notify == NULL && user_data != NULL), CL_INVALID_VALUE);
 
-  errcode = pocl_init_devices (platform);
+  errcode = init_err;
   /* clCreateContext cannot return CL_DEVICE_NOT_FOUND, which is what
    * pocl_init_devices() returns if no devices could be probed. Hence,
    * remap this error to CL_INVALID_DEVICE. Note that this particular

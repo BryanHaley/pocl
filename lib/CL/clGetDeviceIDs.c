@@ -36,14 +36,14 @@ POname(clGetDeviceIDs)(cl_platform_id   platform,
   int devices_added = 0;
   cl_platform_id tmp_platform;
 
-  /* TODO: OpenCL API specification allows implementation dependent
-     behaviour if platform == NULL. Should we just allow it? */
-  POCL_RETURN_ERROR_COND((platform == NULL), CL_INVALID_PLATFORM);
-
   POCL_RETURN_ERROR_COND((num_entries == 0 && devices != NULL), CL_INVALID_VALUE);
   POCL_RETURN_ERROR_COND((num_devices == NULL && devices == NULL), CL_INVALID_VALUE);
 
   POname (clGetPlatformIDs) (1, &tmp_platform, NULL);
+  /* the spec leaves a NULL platform to the implementation; Apple's OpenCL,
+     which Core Image calls this way, takes its one platform */
+  if (platform == NULL)
+    platform = tmp_platform;
   POCL_RETURN_ERROR_ON ((platform != tmp_platform), CL_INVALID_PLATFORM,
                         "Can only return devices from the POCL platform\n");
 

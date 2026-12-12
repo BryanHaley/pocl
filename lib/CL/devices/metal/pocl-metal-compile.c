@@ -49,7 +49,9 @@ static const char *base_options
       "-cl-single-precision-constant "
       "-cl-kernel-arg-info -long-vector -work-dim -enable-printf "
       "-printf-buffer-size=1048576 -fp64=0 -no-zero-allocas "
-      "-physical-storage-buffers -arch=spir64 -module-constants-in-storage-buffer";
+      "-physical-storage-buffers -arch=spir64 -module-constants-in-storage-buffer "
+      /* Apple's OpenCL declares this for Core Image's kernels (cl_kernel.h) */
+      "-D__ci_gamma_scalar_SPI(rgb,y)=powr(rgb,y)";
 
 static void
 add_log (metal_program_t *p, const char *a, const char *b)

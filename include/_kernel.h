@@ -193,4 +193,7 @@
 
 #include "pocl_image_types.h"
 
+/* Apple's OpenCL declares this for Core Image's kernels (cl_kernel.h) */
+#define __ci_gamma_scalar_SPI(rgb, y) powr ((rgb), (y))
+
 #pragma OPENCL EXTENSION all : disable

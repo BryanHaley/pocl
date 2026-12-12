@@ -187,6 +187,8 @@ public:
                                       : nullptr });
     if (Kernels.empty ())
       return fail ("no kernels in the bitcode");
+    if (StringRef (M.getTargetTriple ().str ()).starts_with ("gpu_32"))
+      widenSizeT ();
     if (auto *G = M.getGlobalVariable ("llvm.global.annotations"))
       G->eraseFromParent ();
     if (auto *K = M.getNamedMetadata ("opencl.kernels"))
@@ -243,6 +245,76 @@ private:
   std::string &Log;
   const Module *Lib;
   CallingConv::ID FuncCC;
+
+  /* The size_t parameter's offset in a mangled name, after the first Skip
+     parameters, or npos. Only what vload and vstore take comes up. */
+  static size_t paramAt (StringRef N, unsigned Skip)
+  {
+    size_t At = 2, Len = 0;
+    while (At < N.size () && isdigit (N[At]))
+      Len = Len * 10 + (N[At++] - '0');
+    At += Len;
+    for (unsigned I = 0; I < Skip && At < N.size (); I++)
+      if (N.substr (At).starts_with ("Dv"))
+        {
+          At = N.find ('_', At) + 1;
+          At += N[At] == 'D' ? 2 : 1;
+        }
+      else
+        At += N[At] == 'D' ? 2 : 1;
+    return At < N.size () && N[At] == 'j' ? At : StringRef::npos;
+  }
+
+  /* gpu_32 bitcode has a 32-bit size_t. Its calls to builtins that take or
+     return one go to the 64-bit builtins, extended or truncated. */
+  void widenSizeT ()
+  {
+    Type *I64 = Type::getInt64Ty (C);
+    for (Function &F : make_early_inc_range (M))
+      {
+        if (!F.isDeclaration ())
+          continue;
+        StringRef N = F.getName ();
+        std::string Name = N.str ();
+        int Param = -1;
+        bool Ret = PlainBuiltins.count (Name) && N != "get_work_dim"
+                   && F.getReturnType ()->isIntegerTy (32);
+        if (N.starts_with ("_Z") && (N.contains ("vload") || N.contains ("vstore")))
+          {
+            Param = N.contains ("vload") ? 0 : 1;
+            size_t At = paramAt (N, Param);
+            if (At == StringRef::npos)
+              continue;
+            Name[At] = 'm';
+          }
+        else if (!Ret)
+          continue;
+        std::vector<Type *> Params (F.getFunctionType ()->param_begin (),
+                                    F.getFunctionType ()->param_end ());
+        if (Param >= 0)
+          Params[Param] = I64;
+        Function *NF = Function::Create (
+            FunctionType::get (Ret ? I64 : F.getReturnType (), Params, false),
+            F.getLinkage (), Name + ".wide", &M);
+        for (User *U : make_early_inc_range (F.users ()))
+          {
+            auto *CI = dyn_cast<CallInst> (U);
+            if (!CI)
+              continue;
+            IRBuilder<> B (CI);
+            std::vector<Value *> Args (CI->arg_begin (), CI->arg_end ());
+            if (Param >= 0)
+              Args[Param] = B.CreateZExt (Args[Param], I64);
+            Value *V = B.CreateCall (NF, Args);
+            if (Ret)
+              V = B.CreateTrunc (V, F.getReturnType ());
+            CI->replaceAllUsesWith (V);
+            CI->eraseFromParent ();
+          }
+        F.eraseFromParent ();
+        NF->setName (Name);
+      }
+  }
 
   bool fail (const std::string &S)
   {
