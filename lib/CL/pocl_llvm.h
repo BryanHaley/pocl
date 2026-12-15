@@ -349,6 +349,7 @@ extern "C" {
   /* if some SPIR-V spec constants were changed, use LLVMSPIRVLib
    * to generate new LLVM bitcode from SPIR-V with updated SpecConstants.
    * might change program->program_il & program_il_size */
+  POCL_EXPORT
   int pocl_regen_spirv_binary (cl_program program, cl_uint device_i);
 
   /* applies fixes to SPIR-V input

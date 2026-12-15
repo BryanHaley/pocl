@@ -343,14 +343,10 @@ pocl_cpu_init_common (cl_device_id device, unsigned dev_i)
 
   if (strstr (HOST_DEVICE_EXTENSIONS, "cl_khr_subgroup") != NULL)
     {
-      /* In reality there is no independent SG progress implemented in this
-         version because we can only have one SG in flight at a time, but it's
-         a corner case which allows us to advertise it for full CTS compliance.
-       */
-      device->sub_group_independent_forward_progress = CL_TRUE;
-
-      /* Just an arbitrary number here based on assumption of SG size 32. */
-      device->max_num_sub_groups = device->max_work_group_size / 32;
+      /* each work-item is a sub-group (lib/kernel/subgroups.cl), and they
+         run one after another */
+      device->sub_group_independent_forward_progress = CL_FALSE;
+      device->max_num_sub_groups = device->max_work_group_size;
     }
 
   if (device->builtin_kernel_list

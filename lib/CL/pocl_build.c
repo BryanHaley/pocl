@@ -209,6 +209,7 @@ process_options (const char *options, char *modded_options, char *link_options,
 
   *create_library = 0;
   *flush_denorms = 0;
+  program->uniform_work_group_size = 0;
   *cl_c_version = 0;
   *requires_correctly_rounded_sqrt_div = 0;
   *spir_build = 0;
@@ -296,6 +297,8 @@ process_options (const char *options, char *modded_options, char *link_options,
             }
           else if (pocl_option_listed (cl_parameters_not_yet_supported_by_clang, token))
             {
+              if (!strcmp (token, "-cl-uniform-work-group-size"))
+                program->uniform_work_group_size = 1;
               APPEND_TO_OPTION_BUILD_LOG (
                   "This build option is not yet supported by clang: %s\n",
                   token);

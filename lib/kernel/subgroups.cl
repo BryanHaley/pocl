@@ -21,10 +21,12 @@
    IN THE SOFTWARE.
 */
 
-/* The default implementation of subgroups for CPU drivers. It uses work-group
-   sized local buffers for exchanging the data. The subgroup size is by default
-   the local X dimension side, unless restricted with the
-   intel_reqd_sub_group_size metadata.
+/* The default implementation of subgroups for CPU drivers. Each work-item is
+   a sub-group of its own (MooCL): sub-group sizes of 1 are allowed, every
+   function is then exact, and a sub-group barrier in code that only some
+   work-items reach stays a fence, which PoCL's work-group barriers can't be.
+   The Intel extensions below, not advertised in conformance builds, keep the
+   old model of the local X dimension.
  */
 
 #include "templates.h"
@@ -37,334 +39,134 @@ size_t _CL_OVERLOADABLE get_local_id (unsigned int dimindx);
 size_t _CL_OVERLOADABLE get_local_linear_id (void);
 size_t _CL_OVERLOADABLE get_local_size (unsigned int dimindx);
 size_t _CL_OVERLOADABLE get_enqueued_local_size (unsigned int dimindx);
+void _CL_OVERLOADABLE mem_fence (cl_mem_fence_flags flags);
 
-void _CL_OVERLOADABLE _CL_CONVERGENT work_group_barrier(cl_mem_fence_flags);
 void _CL_OVERLOADABLE
 sub_group_barrier (cl_mem_fence_flags flags)
 {
-  /* This should work as long as there are no diverging
-     subgroups -- right? It models all subgroups of the WG
-     stepping in lockstep. */
-  work_group_barrier (flags);
+  mem_fence (flags);
 }
 
 void _CL_OVERLOADABLE
 sub_group_barrier (cl_mem_fence_flags flags, memory_scope scope)
-    __attribute__ ((noduplicate))
 {
-  work_group_barrier (flags);
+  mem_fence (flags);
 }
 
-uint _CL_OVERLOADABLE _CL_CONVERGENT sub_group_reduce_max(uint );
 int _CL_OVERLOADABLE
 sub_group_any (int predicate)
 {
-  return sub_group_reduce_max ((unsigned)predicate);
+  return predicate != 0;
 }
 
-uint _CL_OVERLOADABLE _CL_CONVERGENT sub_group_reduce_min(uint );
 int _CL_OVERLOADABLE
 sub_group_all (int predicate)
 {
-  return sub_group_reduce_min ((unsigned)predicate);
+  return predicate != 0;
 }
 
 uint _CL_OVERLOADABLE
 get_max_sub_group_size (void)
 {
-  return _pocl_sub_group_size;
-}
-
-uint _CL_OVERLOADABLE
-get_sub_group_id (void)
-{
-  return (uint)get_local_linear_id () / get_max_sub_group_size ();
+  return 1;
 }
 
 uint _CL_OVERLOADABLE
 get_sub_group_size (void)
 {
-  /* The last sub-group of the work-group can have fewer work-items than
-     the maximum sub-group size when the work-group size is not evenly
-     divisible by it. */
-  uint wg_size
-    = (uint)get_local_size (0) * get_local_size (1) * get_local_size (2);
-  uint remaining = wg_size - get_sub_group_id () * get_max_sub_group_size ();
-  return remaining < get_max_sub_group_size () ? remaining
-                                               : get_max_sub_group_size ();
+  return 1;
 }
 
 uint _CL_OVERLOADABLE
-get_num_sub_groups (void)
+get_sub_group_id (void)
 {
-  /* Round up to account for a possibly smaller last sub-group. */
-  uint wg_size
-    = (uint)get_local_size (0) * get_local_size (1) * get_local_size (2);
-  return (wg_size + get_max_sub_group_size () - 1)
-         / get_max_sub_group_size ();
-}
-
-uint _CL_OVERLOADABLE
-get_enqueued_num_sub_groups (void)
-{
-  uint wg_size = (uint)get_enqueued_local_size (0)
-                 * get_enqueued_local_size (1) * get_enqueued_local_size (2);
-  return (wg_size + get_max_sub_group_size () - 1)
-         / get_max_sub_group_size ();
+  return (uint)get_local_linear_id ();
 }
 
 uint _CL_OVERLOADABLE
 get_sub_group_local_id (void)
 {
-  return (uint)get_local_linear_id () % get_max_sub_group_size ();
+  return 0;
 }
 
-static size_t _CL_OVERLOADABLE
-get_first_llid (void)
+uint _CL_OVERLOADABLE
+get_num_sub_groups (void)
 {
-  return get_sub_group_id () * get_max_sub_group_size ();
+  return (uint)(get_local_size (0) * get_local_size (1) * get_local_size (2));
+}
+
+uint _CL_OVERLOADABLE
+get_enqueued_num_sub_groups (void)
+{
+  return (uint)(get_enqueued_local_size (0) * get_enqueued_local_size (1)
+                * get_enqueued_local_size (2));
 }
 
 uint4 _CL_OVERLOADABLE
 sub_group_ballot (int predicate)
 {
-  /* The results for the ballot for all of the WG's SGs. This allocates
-     more than needed (one uint4 for each WI while one for each SG would
-     suffice). */
-  uint4 *votes = __pocl_work_group_alloca (sizeof (uint4), sizeof (uint4), 0);
-
-  /* Temporary storage for the votes of all WIs in the WG. */
-  char *res = __pocl_work_group_alloca (sizeof (char), 4, 0);
-  res[get_local_linear_id ()] = !!predicate;
-
-  sub_group_barrier (CLK_LOCAL_MEM_FENCE);
-  if (get_sub_group_local_id () == 0)
-    {
-      votes[get_sub_group_id ()] = 0;
-
-      /* The subgroup's uint4 where to flip up the ballot results. */
-      uint *v = (uint *)&votes[get_sub_group_id ()];
-      for (uint i = 0; i < get_sub_group_size () && i < sizeof (uint4) * 8;
-           ++i)
-        {
-          v[i / (sizeof (uint) * 8)] |= res[get_first_llid () + i]
-                                        << (i % (sizeof (uint) * 8));
-        }
-    }
-  sub_group_barrier (CLK_LOCAL_MEM_FENCE);
-  return votes[get_sub_group_id ()];
+  return (uint4)(predicate != 0, 0, 0, 0);
 }
 
-#define SUB_GROUP_SHUFFLE_PT(PREFIX, TYPE)                                    \
-  TYPE _CL_OVERLOADABLE PREFIX##sub_group_shuffle (TYPE val, uint index)      \
+/* With one work-item, moving values returns the value itself, reductions
+   and inclusive scans are the value, and exclusive scans the identity. */
+#define SG_SAME(TYPE)                                                         \
+  TYPE _CL_OVERLOADABLE sub_group_broadcast (TYPE x, uint id) { return x; }   \
+  TYPE _CL_OVERLOADABLE sub_group_shuffle (TYPE x, uint id) { return x; }     \
+  TYPE _CL_OVERLOADABLE sub_group_shuffle_xor (TYPE x, uint m) { return x; }  \
+  TYPE _CL_OVERLOADABLE sub_group_shuffle_up (TYPE x, uint d) { return x; }   \
+  TYPE _CL_OVERLOADABLE sub_group_shuffle_down (TYPE x, uint d) { return x; } \
+  TYPE _CL_OVERLOADABLE sub_group_rotate (TYPE x, int d) { return x; }        \
+  TYPE _CL_OVERLOADABLE sub_group_clustered_rotate (TYPE x, int d, uint c)    \
   {                                                                           \
-    volatile TYPE *temp_storage                                               \
-      = __pocl_work_group_alloca (sizeof (TYPE), sizeof (TYPE), 0);           \
-    temp_storage[get_local_linear_id ()] = val;                               \
-    sub_group_barrier (CLK_LOCAL_MEM_FENCE);                                  \
-    return temp_storage[get_first_llid () + index % get_sub_group_size ()];   \
+    return x;                                                                 \
   }
 
-/* Define both the non-prefixed (khr) and Intel-prefixed shuffles. */
-#define SUB_GROUP_SHUFFLE_T(TYPE)                                             \
-  SUB_GROUP_SHUFFLE_PT (, TYPE)                                               \
-  SUB_GROUP_SHUFFLE_PT (intel_, TYPE)
+#define SG_VEC_BROADCAST(TYPE)                                                \
+  TYPE _CL_OVERLOADABLE sub_group_broadcast (TYPE x, uint id) { return x; }
 
-SUB_GROUP_SHUFFLE_T (char)
-SUB_GROUP_SHUFFLE_T (uchar)
-SUB_GROUP_SHUFFLE_T (short)
-SUB_GROUP_SHUFFLE_T (ushort)
-SUB_GROUP_SHUFFLE_T (int)
-SUB_GROUP_SHUFFLE_T (uint)
-SUB_GROUP_SHUFFLE_T (long)
-SUB_GROUP_SHUFFLE_T (ulong)
-__IF_FP16 (SUB_GROUP_SHUFFLE_T (half))
-SUB_GROUP_SHUFFLE_T (float)
-__IF_FP64 (SUB_GROUP_SHUFFLE_T (double))
+#define SG_ARITH(TYPE, MIN, MAX)                                              \
+  TYPE _CL_OVERLOADABLE sub_group_reduce_add (TYPE x) { return x; }           \
+  TYPE _CL_OVERLOADABLE sub_group_reduce_min (TYPE x) { return x; }           \
+  TYPE _CL_OVERLOADABLE sub_group_reduce_max (TYPE x) { return x; }           \
+  TYPE _CL_OVERLOADABLE sub_group_scan_inclusive_add (TYPE x) { return x; }   \
+  TYPE _CL_OVERLOADABLE sub_group_scan_inclusive_min (TYPE x) { return x; }   \
+  TYPE _CL_OVERLOADABLE sub_group_scan_inclusive_max (TYPE x) { return x; }   \
+  TYPE _CL_OVERLOADABLE sub_group_scan_exclusive_add (TYPE x)                 \
+  {                                                                           \
+    return (TYPE)0;                                                           \
+  }                                                                           \
+  TYPE _CL_OVERLOADABLE sub_group_scan_exclusive_min (TYPE x) { return MAX; } \
+  TYPE _CL_OVERLOADABLE sub_group_scan_exclusive_max (TYPE x) { return MIN; }
+
+#define SG_ALL(TYPE, MIN, MAX)                                                \
+  SG_SAME (TYPE)                                                              \
+  SG_ARITH (TYPE, MIN, MAX)                                                   \
+  SG_VEC_BROADCAST (TYPE##2)                                                  \
+  SG_VEC_BROADCAST (TYPE##3)                                                  \
+  SG_VEC_BROADCAST (TYPE##4)                                                  \
+  SG_VEC_BROADCAST (TYPE##8)                                                  \
+  SG_VEC_BROADCAST (TYPE##16)
+
+SG_ALL (char, CHAR_MIN, CHAR_MAX)
+SG_ALL (uchar, 0, UCHAR_MAX)
+SG_ALL (short, SHRT_MIN, SHRT_MAX)
+SG_ALL (ushort, 0, USHRT_MAX)
+SG_ALL (int, INT_MIN, INT_MAX)
+SG_ALL (uint, 0, UINT_MAX)
+SG_ALL (long, LONG_MIN, LONG_MAX)
+SG_ALL (ulong, 0, ULONG_MAX)
+SG_ALL (float, -INFINITY, INFINITY)
+__IF_FP16 (SG_ALL (half, (half)(-INFINITY), (half)INFINITY))
+__IF_FP64 (SG_ALL (double, -INFINITY, INFINITY))
 
 #ifdef cl_intel_subgroups
-#define SUB_GROUP_SHUFFLE_VEC(TYPE)                                           \
-  SUB_GROUP_SHUFFLE_PT (intel_, TYPE##2)                                      \
-  SUB_GROUP_SHUFFLE_PT (intel_, TYPE##3)                                      \
-  SUB_GROUP_SHUFFLE_PT (intel_, TYPE##4)                                      \
-  SUB_GROUP_SHUFFLE_PT (intel_, TYPE##8)                                      \
-  SUB_GROUP_SHUFFLE_PT (intel_, TYPE##16)
-
-SUB_GROUP_SHUFFLE_VEC (float)
-SUB_GROUP_SHUFFLE_VEC (int)
-SUB_GROUP_SHUFFLE_VEC (uint)
+static size_t _CL_OVERLOADABLE
+get_first_llid (void)
+{
+  return get_sub_group_id () * get_max_sub_group_size ();
+}
 #endif
-
-#define SUB_GROUP_SHUFFLE_XOR_PT(PREFIX, TYPE)                                \
-  TYPE _CL_OVERLOADABLE PREFIX##sub_group_shuffle_xor (TYPE val, uint mask)   \
-  {                                                                           \
-    volatile TYPE *temp_storage                                               \
-      = __pocl_work_group_alloca (sizeof (TYPE), sizeof (TYPE), 0);           \
-    temp_storage[get_local_linear_id ()] = val;                               \
-    sub_group_barrier (CLK_LOCAL_MEM_FENCE);                                  \
-    return temp_storage[get_first_llid ()                                     \
-                        + (get_sub_group_local_id () ^ mask)                  \
-                            % get_sub_group_size ()];                         \
-  }
-
-/* Define both the non-prefixed (khr) and Intel-prefixed shuffles. */
-#define SUB_GROUP_SHUFFLE_XOR_T(TYPE)                                         \
-  SUB_GROUP_SHUFFLE_XOR_PT (, TYPE)                                           \
-  SUB_GROUP_SHUFFLE_XOR_PT (intel_, TYPE)
-
-SUB_GROUP_SHUFFLE_XOR_T (char)
-SUB_GROUP_SHUFFLE_XOR_T (uchar)
-SUB_GROUP_SHUFFLE_XOR_T (short)
-SUB_GROUP_SHUFFLE_XOR_T (ushort)
-SUB_GROUP_SHUFFLE_XOR_T (int)
-SUB_GROUP_SHUFFLE_XOR_T (uint)
-SUB_GROUP_SHUFFLE_XOR_T (long)
-SUB_GROUP_SHUFFLE_XOR_T (ulong)
-__IF_FP16 (SUB_GROUP_SHUFFLE_XOR_T (half))
-SUB_GROUP_SHUFFLE_XOR_T (float)
-__IF_FP64 (SUB_GROUP_SHUFFLE_XOR_T (double))
-
-#ifdef cl_intel_subgroups
-#define SUB_GROUP_SHUFFLE_XOR_VEC(TYPE)                                       \
-  SUB_GROUP_SHUFFLE_XOR_PT (intel_, TYPE##2)                                  \
-  SUB_GROUP_SHUFFLE_XOR_PT (intel_, TYPE##3)                                  \
-  SUB_GROUP_SHUFFLE_XOR_PT (intel_, TYPE##4)                                  \
-  SUB_GROUP_SHUFFLE_XOR_PT (intel_, TYPE##8)                                  \
-  SUB_GROUP_SHUFFLE_XOR_PT (intel_, TYPE##16)
-
-SUB_GROUP_SHUFFLE_XOR_VEC (float)
-SUB_GROUP_SHUFFLE_XOR_VEC (int)
-SUB_GROUP_SHUFFLE_XOR_VEC (uint)
-#endif
-
-#define SUB_GROUP_BROADCAST_T(TYPE)                                           \
-  TYPE _CL_OVERLOADABLE sub_group_broadcast (TYPE val, uint id)               \
-  {                                                                           \
-    return sub_group_shuffle (val, id);                                       \
-  }
-
-SUB_GROUP_BROADCAST_T (int)
-SUB_GROUP_BROADCAST_T (uint)
-SUB_GROUP_BROADCAST_T (long)
-SUB_GROUP_BROADCAST_T (ulong)
-__IF_FP16 (SUB_GROUP_BROADCAST_T (half))
-SUB_GROUP_BROADCAST_T (float)
-__IF_FP64 (SUB_GROUP_BROADCAST_T (double))
-
-#define SUB_GROUP_REDUCE_OT(OPNAME, OPERATION, TYPE)                          \
-  TYPE _CL_OVERLOADABLE sub_group_reduce##OPNAME (TYPE val)                   \
-  {                                                                           \
-    volatile TYPE *temp_storage                                               \
-      = __pocl_work_group_alloca (sizeof (TYPE), sizeof (TYPE), 0);           \
-    temp_storage[get_local_linear_id ()] = val;                               \
-    sub_group_barrier (CLK_LOCAL_MEM_FENCE);                                  \
-    if (get_sub_group_local_id () == 0)                                       \
-      {                                                                       \
-        for (uint i = 1; i < get_sub_group_size (); ++i)                      \
-          {                                                                   \
-            TYPE a = temp_storage[get_first_llid ()],                         \
-                 b = temp_storage[get_first_llid () + i];                     \
-            temp_storage[get_first_llid ()] = OPERATION;                      \
-          }                                                                   \
-      }                                                                       \
-    sub_group_barrier (CLK_LOCAL_MEM_FENCE);                                  \
-    return temp_storage[get_first_llid ()];                                   \
-  }
-
-#define SUB_GROUP_REDUCE_T(OPNAME, OPERATION)                                 \
-  SUB_GROUP_REDUCE_OT (OPNAME, OPERATION, int)                                \
-  SUB_GROUP_REDUCE_OT (OPNAME, OPERATION, uint)                               \
-  SUB_GROUP_REDUCE_OT (OPNAME, OPERATION, long)                               \
-  SUB_GROUP_REDUCE_OT (OPNAME, OPERATION, ulong)                              \
-  SUB_GROUP_REDUCE_OT (OPNAME, OPERATION, float)                              \
-  __IF_FP16 (SUB_GROUP_REDUCE_OT (OPNAME, OPERATION, half))                   \
-  __IF_FP64 (SUB_GROUP_REDUCE_OT (OPNAME, OPERATION, double))
-
-SUB_GROUP_REDUCE_T (_add, (a + b))
-SUB_GROUP_REDUCE_T (_min, (a > b ? b : a))
-SUB_GROUP_REDUCE_T (_max, (a > b ? a : b))
-
-#define SUB_GROUP_SCAN_INCLUSIVE_OT(OPNAME, OPERATION, TYPE)                  \
-  TYPE _CL_OVERLOADABLE sub_group_scan_inclusive##OPNAME (TYPE val)           \
-  {                                                                           \
-    volatile TYPE *data                                                       \
-      = __pocl_work_group_alloca (sizeof (TYPE), sizeof (TYPE), 0);           \
-    data[get_local_linear_id ()] = val;                                       \
-    sub_group_barrier (CLK_LOCAL_MEM_FENCE);                                  \
-    if (get_sub_group_local_id () == 0)                                       \
-      {                                                                       \
-        for (uint i = 1; i < get_sub_group_size (); ++i)                      \
-          {                                                                   \
-            TYPE a = data[get_first_llid () + i - 1],                         \
-                 b = data[get_first_llid () + i];                             \
-            data[get_first_llid () + i] = OPERATION;                          \
-          }                                                                   \
-      }                                                                       \
-    sub_group_barrier (CLK_LOCAL_MEM_FENCE);                                  \
-    return data[get_local_linear_id ()];                                      \
-  }
-
-#define SUB_GROUP_SCAN_INCLUSIVE_T(OPNAME, OPERATION)                         \
-  SUB_GROUP_SCAN_INCLUSIVE_OT (OPNAME, OPERATION, int)                        \
-  SUB_GROUP_SCAN_INCLUSIVE_OT (OPNAME, OPERATION, uint)                       \
-  SUB_GROUP_SCAN_INCLUSIVE_OT (OPNAME, OPERATION, long)                       \
-  SUB_GROUP_SCAN_INCLUSIVE_OT (OPNAME, OPERATION, ulong)                      \
-  SUB_GROUP_SCAN_INCLUSIVE_OT (OPNAME, OPERATION, float)                      \
-  __IF_FP16 (SUB_GROUP_SCAN_INCLUSIVE_OT (OPNAME, OPERATION, half))           \
-  __IF_FP64 (SUB_GROUP_SCAN_INCLUSIVE_OT (OPNAME, OPERATION, double))
-
-SUB_GROUP_SCAN_INCLUSIVE_T (_add, (a + b))
-SUB_GROUP_SCAN_INCLUSIVE_T (_min, (a > b ? b : a))
-SUB_GROUP_SCAN_INCLUSIVE_T (_max, (a > b ? a : b))
-
-#define SUB_GROUP_SCAN_EXCLUSIVE_OT(OPNAME, OPERATION, TYPE, ID)              \
-  TYPE _CL_OVERLOADABLE sub_group_scan_exclusive##OPNAME (TYPE val)           \
-  {                                                                           \
-    volatile TYPE *data = __pocl_work_group_alloca (                          \
-      sizeof (TYPE), sizeof (TYPE), sizeof (TYPE));                           \
-    data[get_local_linear_id () + 1] = val;                                   \
-    data[get_first_llid ()] = ID;                                             \
-    sub_group_barrier (CLK_LOCAL_MEM_FENCE);                                  \
-    if (get_sub_group_local_id () == 0)                                       \
-      {                                                                       \
-        for (uint i = 1; i < get_sub_group_size (); ++i)                      \
-          {                                                                   \
-            TYPE a = data[get_first_llid () + i - 1],                         \
-                 b = data[get_first_llid () + i];                             \
-            data[get_first_llid () + i] = OPERATION;                          \
-          }                                                                   \
-      }                                                                       \
-    sub_group_barrier (CLK_LOCAL_MEM_FENCE);                                  \
-    return data[get_local_linear_id ()];                                      \
-  }
-
-SUB_GROUP_SCAN_EXCLUSIVE_OT (_add, a + b, int, 0)
-SUB_GROUP_SCAN_EXCLUSIVE_OT (_add, a + b, uint, 0)
-SUB_GROUP_SCAN_EXCLUSIVE_OT (_add, a + b, long, 0)
-SUB_GROUP_SCAN_EXCLUSIVE_OT (_add, a + b, ulong, 0)
-SUB_GROUP_SCAN_EXCLUSIVE_OT (_add, a + b, float, 0.0f)
-__IF_FP16 (SUB_GROUP_SCAN_EXCLUSIVE_OT (_add, a + b, half, 0))
-__IF_FP64 (SUB_GROUP_SCAN_EXCLUSIVE_OT (_add, a + b, double, 0))
-
-SUB_GROUP_SCAN_EXCLUSIVE_OT (_min, a > b ? b : a, int, INT_MAX)
-SUB_GROUP_SCAN_EXCLUSIVE_OT (_min, a > b ? b : a, uint, UINT_MAX)
-SUB_GROUP_SCAN_EXCLUSIVE_OT (_min, a > b ? b : a, long, LONG_MAX)
-SUB_GROUP_SCAN_EXCLUSIVE_OT (_min, a > b ? b : a, ulong, ULONG_MAX)
-SUB_GROUP_SCAN_EXCLUSIVE_OT (_min, a > b ? b : a, float, +INFINITY)
-__IF_FP16 (
-  SUB_GROUP_SCAN_EXCLUSIVE_OT (_min, a > b ? b : a, half, (half)(+INFINITY)))
-__IF_FP64 (SUB_GROUP_SCAN_EXCLUSIVE_OT (
-  _min, a > b ? b : a, double, (double)(+INFINITY)))
-
-SUB_GROUP_SCAN_EXCLUSIVE_OT (_max, a > b ? a : b, int, INT_MIN)
-SUB_GROUP_SCAN_EXCLUSIVE_OT (_max, a > b ? a : b, uint, 0)
-SUB_GROUP_SCAN_EXCLUSIVE_OT (_max, a > b ? a : b, long, LONG_MIN)
-SUB_GROUP_SCAN_EXCLUSIVE_OT (_max, a > b ? a : b, ulong, 0)
-SUB_GROUP_SCAN_EXCLUSIVE_OT (_max, a > b ? a : b, float, -INFINITY)
-__IF_FP16 (
-  SUB_GROUP_SCAN_EXCLUSIVE_OT (_max, a > b ? a : b, half, (half)(-INFINITY)))
-__IF_FP64 (SUB_GROUP_SCAN_EXCLUSIVE_OT (
-  _max, a > b ? a : b, double, (double)(-INFINITY)))
 
 #ifdef cl_intel_subgroups
 

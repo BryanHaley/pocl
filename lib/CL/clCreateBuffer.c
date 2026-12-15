@@ -52,8 +52,9 @@ pocl_create_memobject (cl_context context,
   if (flags == 0)
     flags = CL_MEM_READ_WRITE;
 
-  /* validate presence of extension on all devices */
-  if (flags & CL_MEM_DEVICE_PRIVATE_ADDRESS_EXT)
+  /* validate presence of extension on all devices; clSVMAlloc's shadow
+     buffers use the flag without it */
+  if ((flags & CL_MEM_DEVICE_PRIVATE_ADDRESS_EXT) && !host_ptr_is_svm)
     {
       POCL_GOTO_ERROR_ON (
         context->no_devices_support_bda, CL_INVALID_DEVICE,

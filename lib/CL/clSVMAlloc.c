@@ -68,18 +68,21 @@ POname(clSVMAlloc)(cl_context context,
                         "contains invalid bits (nonexistent flags)\n");
 
   /* CL_MEM_SVM_FINE_GRAIN_BUFFER or CL_MEM_SVM_ATOMICS is specified in flags
-   * and these are not supported by at least one device in context. */
-  if (flags & CL_MEM_SVM_FINE_GRAIN_BUFFER)
-    for (i=0; i < context->num_devices; i++)
-      POCL_RETURN_ERROR_ON((DEVICE_SVM_FINEGR(context->devices[i]) == 0), NULL,
-                           "One of the devices in the context doesn't support "
-                           "fine-grained buffers, and it's in flags\n");
-
-  if (flags & CL_MEM_SVM_ATOMICS)
-    for (i=0; i < context->num_devices; i++)
-      POCL_RETURN_ERROR_ON((DEVICE_SVM_ATOM(context->devices[i]) == 0), NULL,
-                           "One of the devices in the context doesn't support "
-                           "SVM atomics buffers, and it's in flags\n");
+   * and these are not supported by at least one device in context: a device
+   * that supports them allocates (MooCL, whose GPU has coarse-grain SVM). */
+  cl_device_id allocdev = context->svm_allocdev;
+  if (flags & (CL_MEM_SVM_FINE_GRAIN_BUFFER | CL_MEM_SVM_ATOMICS))
+    {
+      allocdev = NULL;
+      for (i = 0; i < context->num_devices && !allocdev; i++)
+        if (DEVICE_SVM_FINEGR (context->devices[i])
+            && (!(flags & CL_MEM_SVM_ATOMICS)
+                || DEVICE_SVM_ATOM (context->devices[i])))
+          allocdev = context->devices[i];
+      POCL_RETURN_ERROR_ON ((allocdev == NULL), NULL,
+                            "No device in the context supports "
+                            "fine-grained or atomic SVM, and it's in flags\n");
+    }
 
   if (alignment == 0)
     alignment = context->svm_allocdev->min_data_type_align_size;
@@ -97,8 +100,7 @@ POname(clSVMAlloc)(cl_context context,
   pocl_raw_ptr *item = calloc (1, sizeof (pocl_raw_ptr));
   POCL_RETURN_ERROR_ON ((item == NULL), NULL, "out of host memory\n");
 
-  void *ptr = context->svm_allocdev->ops->svm_alloc (context->svm_allocdev,
-                                                     flags, size);
+  void *ptr = allocdev->ops->svm_alloc (allocdev, flags, size);
   if (ptr == NULL)
     {
       POCL_MEM_FREE (item);
@@ -110,12 +112,13 @@ POname(clSVMAlloc)(cl_context context,
   /* Register the pointer as a SVM pointer so clCreateBuffer() detects it. */
   item->vm_ptr = ptr;
   item->size = size;
+  item->svm_allocdev = allocdev;
   int inserted = pocl_raw_ptr_set_insert (context->raw_ptrs, item);
   POCL_UNLOCK_OBJ (context);
 
   if (!inserted) {
       POCL_MEM_FREE (item);
-      context->svm_allocdev->ops->svm_free (context->svm_allocdev, ptr);
+      allocdev->ops->svm_free (allocdev, ptr);
       return NULL;
   }
 
@@ -137,7 +140,7 @@ POname(clSVMAlloc)(cl_context context,
       POCL_LOCK_OBJ (context);
       pocl_raw_ptr_set_erase (context->raw_ptrs, item);
       POCL_UNLOCK_OBJ (context);
-      context->svm_allocdev->ops->svm_free (context->svm_allocdev, ptr);
+      allocdev->ops->svm_free (allocdev, ptr);
       POCL_MSG_ERR ("Failed to allocate memory a shadow cl_mem object.\n");
       return NULL;
     }

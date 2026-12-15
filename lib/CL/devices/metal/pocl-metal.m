@@ -43,7 +43,10 @@
 #include "pocl_local_size.h"
 #include "pocl_mem_management.h"
 #include "pocl_timing.h"
+#include "pocl_image_util.h"
 #include "pocl_util.h"
+#include "pocl_version.h"
+#include "spirv_queries.h"
 #include "utlist.h"
 
 typedef struct
@@ -57,7 +60,23 @@ typedef struct
   pthread_t thread;
   void *device; /* id<MTLDevice> */
   void *queue;  /* id<MTLCommandQueue> */
+  /* coarse-grain SVM: allocations come from one buffer, so a host address
+     and its device address differ by the same amount for all of them */
+  pocl_lock_t svm_lock;
+  void *svm_arena; /* id<MTLBuffer>, made at the first clSVMAlloc */
+  char *svm_host;
+  uint64_t svm_dev;
+  size_t svm_size;
+  struct svm_block *svm_blocks;
+  unsigned svm_nblocks;
 } metal_device_data_t;
+
+/* a piece of the SVM arena, in address order */
+struct svm_block
+{
+  size_t offset, size;
+  int used;
+};
 
 typedef struct
 {
@@ -72,6 +91,10 @@ static cl_program_binary_type metal_binary_type (cl_device_id device,
 static cl_int metal_gl_context_assoc (cl_device_id device,
                                       cl_gl_context_info type,
                                       const cl_context_properties *props);
+
+static cl_int metal_get_subgroup_info (cl_device_id, cl_kernel, unsigned,
+                                       cl_kernel_sub_group_info, size_t,
+                                       const void *, size_t, void *, size_t *);
 
 void
 pocl_metal_init_device_ops (struct pocl_device_ops *ops)
@@ -116,6 +139,7 @@ pocl_metal_init_device_ops (struct pocl_device_ops *ops)
   ops->link_program = pocl_metal_link_program;
   ops->build_binary = pocl_metal_build_binary;
   ops->free_program = pocl_metal_free_program;
+  ops->get_subgroup_info_ext = metal_get_subgroup_info;
   ops->count_kernels = pocl_metal_count_kernels;
   ops->setup_metadata = pocl_metal_setup_metadata;
   ops->supports_binary = pocl_metal_supports_binary;
@@ -139,6 +163,13 @@ pocl_metal_init_device_ops (struct pocl_device_ops *ops)
   ops->build_hash = pocl_metal_build_hash;
   ops->compute_local_size = pocl_default_local_size_optimizer;
   ops->get_synchronized_timestamps = pocl_driver_get_synchronized_timestamps;
+  ops->svm_alloc = pocl_metal_svm_alloc;
+  ops->set_kernel_exec_info_ext = pocl_metal_set_kernel_exec_info_ext;
+  ops->svm_free = pocl_metal_svm_free;
+  ops->svm_copy = pocl_driver_svm_copy;
+  ops->svm_fill = pocl_driver_svm_fill;
+  ops->svm_copy_rect = pocl_driver_copy_rect_memcpy;
+  ops->svm_fill_rect = pocl_driver_svm_fill_rect;
 }
 
 /* image formats, and the Metal pixel format each one is */
@@ -159,6 +190,10 @@ static const struct
   CHANNELS (CL_RG, RG),
   CHANNELS (CL_RGBA, RGBA),
   F (CL_BGRA, CL_UNORM_INT8, BGRA8Unorm),
+  /* cl_khr_depth_images, last as only 2D images take them; kernels see a
+     one-channel float image */
+  F (CL_DEPTH, CL_FLOAT, R32Float),
+  F (CL_DEPTH, CL_UNORM_INT16, R16Unorm),
 #undef CHANNELS
 #undef F
 };
@@ -199,6 +234,8 @@ pocl_metal_init (unsigned j, cl_device_id dev, const char *parameters)
 
       if (mdev == nil)
         return CL_DEVICE_NOT_FOUND;
+      if (@available (macOS 15.0, *))
+        metal_msl_minor = 2;
       if (!(d = calloc (1, sizeof *d)))
         return CL_OUT_OF_HOST_MEMORY;
 
@@ -206,6 +243,7 @@ pocl_metal_init (unsigned j, cl_device_id dev, const char *parameters)
       d->device = (__bridge_retained void *)mdev;
       d->queue = (__bridge_retained void *)[mdev newCommandQueue];
       POCL_INIT_LOCK (d->work_lock);
+      POCL_INIT_LOCK (d->svm_lock);
       POCL_INIT_COND (d->work_cond);
       dev->data = d;
       if (pthread_create (&d->thread, NULL, driver_thread, dev))
@@ -218,9 +256,33 @@ pocl_metal_init (unsigned j, cl_device_id dev, const char *parameters)
                "cl_khr_global_int32_extended_atomics "
                "cl_khr_local_int32_base_atomics "
                "cl_khr_local_int32_extended_atomics cl_khr_3d_image_writes "
-               "cl_khr_gl_sharing cl_APPLE_gl_sharing");
+               "cl_khr_gl_sharing cl_APPLE_gl_sharing cl_khr_il_program "
+               "cl_khr_spirv_queries cl_khr_extended_bit_ops "
+               "cl_khr_suggested_local_work_size cl_khr_device_uuid "
+               "cl_khr_integer_dot_product cl_khr_fp16 cl_khr_depth_images "
+               "cl_khr_subgroups cl_khr_subgroup_extended_types "
+               "cl_khr_subgroup_non_uniform_vote cl_khr_subgroup_ballot "
+               "cl_khr_subgroup_non_uniform_arithmetic "
+               "cl_khr_subgroup_shuffle cl_khr_subgroup_shuffle_relative "
+               "cl_khr_subgroup_clustered_reduce cl_khr_subgroup_rotate");
       /* GL objects through MooGL, in PoCL's pocl_moogl.c */
       dev->has_gl_interop = CL_TRUE;
+      dev->non_uniform_work_group_support = CL_TRUE;
+      if (metal_msl_minor >= 2)
+        {
+          dev->atomic_memory_capabilities
+              = CL_DEVICE_ATOMIC_ORDER_RELAXED | CL_DEVICE_ATOMIC_ORDER_ACQ_REL
+                | CL_DEVICE_ATOMIC_ORDER_SEQ_CST
+                | CL_DEVICE_ATOMIC_SCOPE_WORK_GROUP
+                | CL_DEVICE_ATOMIC_SCOPE_DEVICE;
+          dev->atomic_fence_capabilities
+              = CL_DEVICE_ATOMIC_ORDER_RELAXED | CL_DEVICE_ATOMIC_ORDER_ACQ_REL
+                | CL_DEVICE_ATOMIC_ORDER_SEQ_CST
+                | CL_DEVICE_ATOMIC_SCOPE_WORK_ITEM
+                | CL_DEVICE_ATOMIC_SCOPE_WORK_GROUP
+                | CL_DEVICE_ATOMIC_SCOPE_DEVICE;
+        }
+      dev->wg_collective_func_support = CL_TRUE;
 
       dev->type = CL_DEVICE_TYPE_GPU;
       dev->vendor = "Apple";
@@ -229,11 +291,20 @@ pocl_metal_init (unsigned j, cl_device_id dev, const char *parameters)
       dev->long_name = strdup (mdev.name.UTF8String);
       dev->profile = "FULL_PROFILE";
 
-      dev->version = "OpenCL 1.2 pocl Metal";
-      dev->version_as_int = 120;
-      dev->version_as_cl = CL_MAKE_VERSION (1, 2, 0);
-      dev->opencl_c_version_as_opt = "CL1.2";
-      dev->opencl_c_version_as_cl = CL_MAKE_VERSION (1, 2, 0);
+      dev->version = "OpenCL 3.1 pocl Metal";
+      dev->version_as_int = 310;
+      dev->version_as_cl = CL_MAKE_VERSION (3, 1, 0);
+      dev->opencl_c_version_as_opt = "CL3.0";
+      dev->opencl_c_version_as_cl = CL_MAKE_VERSION (3, 0, 0);
+      if (metal_msl_minor >= 2)
+        metal_clspv_features = METAL_CLSPV_FEATURES METAL_ATOMIC_FEATURES;
+      static char features[512];
+      snprintf (features, sizeof features, "%s,__opencl_c_fp16",
+                metal_clspv_features);
+      for (char *c = features; *c; c++)
+        if (*c == ',')
+          *c = ' ';
+      dev->features = features;
 
       /* the same memory as the host and the CPU devices */
       dev->global_mem_id = 0;
@@ -256,6 +327,10 @@ pocl_metal_init (unsigned j, cl_device_id dev, const char *parameters)
       dev->max_work_item_sizes[1] = mdev.maxThreadsPerThreadgroup.height;
       dev->max_work_item_sizes[2] = mdev.maxThreadsPerThreadgroup.depth;
       dev->preferred_wg_size_multiple = 32;
+      /* sub-groups are SIMD groups of 32, all of a threadgroup resident at
+         once, so one can wait on another */
+      dev->max_num_sub_groups = dev->max_work_group_size / METAL_SIMD_WIDTH;
+      dev->sub_group_independent_forward_progress = CL_TRUE;
 
       /* buffers reach kernels as 64-bit GPU addresses */
       dev->address_bits = 64;
@@ -272,14 +347,17 @@ pocl_metal_init (unsigned j, cl_device_id dev, const char *parameters)
         cl_formats[i] = formats[i].cl;
       for (int i = 0; i < NUM_OPENCL_IMAGE_TYPES; i++)
         {
+          int depth = i == pocl_opencl_image_type_to_index (CL_MEM_OBJECT_IMAGE2D)
+                      || i == pocl_opencl_image_type_to_index (
+                             CL_MEM_OBJECT_IMAGE2D_ARRAY);
           dev->image_formats[i] = cl_formats;
-          dev->num_image_formats[i] = NFORMATS;
+          dev->num_image_formats[i] = depth ? NFORMATS : NFORMATS - 2;
         }
       dev->single_fp_config = CL_FP_ROUND_TO_NEAREST | CL_FP_INF_NAN | CL_FP_FMA;
       dev->double_fp_config = 0;
-      dev->half_fp_config = 0;
+      dev->half_fp_config = CL_FP_ROUND_TO_NEAREST | CL_FP_INF_NAN;
       dev->preferred_vector_width_double = dev->native_vector_width_double = 0;
-      dev->preferred_vector_width_half = dev->native_vector_width_half = 0;
+      dev->preferred_vector_width_half = dev->native_vector_width_half = 1;
 
       dev->compiler_available = CL_TRUE;
       dev->linker_available = CL_TRUE;
@@ -289,15 +367,151 @@ pocl_metal_init (unsigned j, cl_device_id dev, const char *parameters)
       /* out of order: a command runs as soon as what it waits on is done */
       dev->on_host_queue_props
           = CL_QUEUE_PROFILING_ENABLE | CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE;
+      dev->global_var_max_size = 1 << 20;
+      dev->global_var_pref_size = 1 << 16;
+      /* the arena's GPU addresses aren't the host's, so pointers are moved
+         between them in kernels (clspv's -svm-arena) */
+      dev->svm_caps = CL_DEVICE_SVM_COARSE_GRAIN_BUFFER;
+      dev->svm_allocation_priority = 2;
       dev->max_sub_devices = 0;
       dev->num_partition_properties = 0;
       dev->num_partition_types = 0;
 
+      dev->supported_spir_v_versions = "SPIR-V_1.5 SPIR-V_1.4 SPIR-V_1.3 "
+                                       "SPIR-V_1.2 SPIR-V_1.1 SPIR-V_1.0";
+      dev->supported_spirv_extensions = "";
+
       pocl_setup_opencl_c_with_version (dev);
       pocl_setup_features_with_version (dev);
       pocl_setup_extensions_with_version (dev);
+      dev->dot_product_caps
+          = CL_DEVICE_INTEGER_DOT_PRODUCT_INPUT_4x8BIT_KHR
+            | CL_DEVICE_INTEGER_DOT_PRODUCT_INPUT_4x8BIT_PACKED_KHR;
+      memset (&dev->dot_product_accel_props_8bit, 0,
+              sizeof dev->dot_product_accel_props_8bit);
+      memset (&dev->dot_product_accel_props_4x8bit, 0,
+              sizeof dev->dot_product_accel_props_4x8bit);
+      pocl_set_device_uuid (dev->device_uuid, j, dev->ops->device_name);
+      pocl_set_driver_uuid (dev->driver_uuid, POCL_VERSION_FULL);
+      dev->luid_is_valid = 0;
+      memset (dev->device_luid, 0, CL_LUID_SIZE_KHR);
+      dev->device_node_mask = 1;
+
+      pocl_setup_ils_with_version (dev);
+      pocl_setup_spirv_queries (dev);
+      /* the OpenCL-CTS release MooCL is tested with */
+      dev->version_of_latest_passed_cts = "v2026-07-09-00";
       return CL_SUCCESS;
     }
+}
+
+/* MOOCL_SVM_ARENA_MB sets the arena's size; a kernel run that can see it
+   keeps all of it in memory */
+void *
+pocl_metal_svm_alloc (cl_device_id dev, cl_svm_mem_flags flags, size_t size)
+{
+  metal_device_data_t *d = dev->data;
+  const size_t align = 128;
+  void *ptr = NULL;
+
+  size = (size + align - 1) & ~(align - 1);
+  POCL_LOCK (d->svm_lock);
+  if (!d->svm_arena)
+    {
+      size_t mb = pocl_get_int_option ("MOOCL_SVM_ARENA_MB", 256);
+      id<MTLBuffer> b = [(__bridge id<MTLDevice>)d->device
+          newBufferWithLength:mb << 20
+                      options:MTLResourceStorageModeShared];
+      d->svm_blocks = malloc (sizeof *d->svm_blocks);
+      if (b && d->svm_blocks)
+        {
+          d->svm_arena = (__bridge_retained void *)b;
+          d->svm_host = b.contents;
+          d->svm_dev = b.gpuAddress;
+          d->svm_size = b.length;
+          d->svm_blocks[0] = (struct svm_block){ 0, b.length, 0 };
+          d->svm_nblocks = 1;
+        }
+    }
+  for (unsigned i = 0; i < d->svm_nblocks; i++)
+    {
+      struct svm_block *blk = &d->svm_blocks[i];
+      if (blk->used || blk->size < size)
+        continue;
+      if (blk->size > size)
+        {
+          struct svm_block *grown = realloc (
+              d->svm_blocks, (d->svm_nblocks + 1) * sizeof *grown);
+          if (!grown)
+            break;
+          d->svm_blocks = grown;
+          blk = &d->svm_blocks[i];
+          memmove (blk + 1, blk, (d->svm_nblocks - i) * sizeof *blk);
+          d->svm_nblocks++;
+          blk[1].offset = blk->offset + size;
+          blk[1].size = blk->size - size;
+          blk[1].used = 0;
+          blk->size = size;
+        }
+      blk->used = 1;
+      ptr = d->svm_host + blk->offset;
+      break;
+    }
+  POCL_UNLOCK (d->svm_lock);
+  return ptr;
+}
+
+/* the whole SVM arena is resident for every kernel, so a kernel can reach
+   any SVM pointer; system memory it can't */
+cl_int
+pocl_metal_set_kernel_exec_info_ext (cl_device_id dev,
+                                     unsigned program_device_i,
+                                     cl_kernel kernel, cl_uint param_name,
+                                     size_t param_value_size,
+                                     const void *param_value)
+{
+  switch (param_name)
+    {
+    case CL_KERNEL_EXEC_INFO_SVM_PTRS:
+      return CL_SUCCESS;
+    case CL_KERNEL_EXEC_INFO_SVM_FINE_GRAIN_SYSTEM:
+      return param_value && *(const cl_bool *)param_value
+                 ? CL_INVALID_OPERATION
+                 : CL_SUCCESS;
+    default:
+      return CL_INVALID_VALUE;
+    }
+}
+
+void
+pocl_metal_svm_free (cl_device_id dev, void *svm_ptr)
+{
+  metal_device_data_t *d = dev->data;
+
+  POCL_LOCK (d->svm_lock);
+  for (unsigned i = 0; i < d->svm_nblocks; i++)
+    if (d->svm_blocks[i].used
+        && d->svm_host + d->svm_blocks[i].offset == (char *)svm_ptr)
+      {
+        d->svm_blocks[i].used = 0;
+        /* join free neighbours */
+        if (i + 1 < d->svm_nblocks && !d->svm_blocks[i + 1].used)
+          {
+            d->svm_blocks[i].size += d->svm_blocks[i + 1].size;
+            memmove (&d->svm_blocks[i + 1], &d->svm_blocks[i + 2],
+                     (d->svm_nblocks - i - 2) * sizeof *d->svm_blocks);
+            d->svm_nblocks--;
+          }
+        if (i > 0 && !d->svm_blocks[i - 1].used)
+          {
+            d->svm_blocks[i - 1].size += d->svm_blocks[i].size;
+            memmove (&d->svm_blocks[i], &d->svm_blocks[i + 1],
+                     (d->svm_nblocks - i - 1) * sizeof *d->svm_blocks);
+            d->svm_nblocks--;
+          }
+        break;
+      }
+  POCL_UNLOCK (d->svm_lock);
 }
 
 cl_int
@@ -312,6 +526,9 @@ pocl_metal_uninit (unsigned j, cl_device_id dev)
       POCL_SIGNAL_COND (d->work_cond);
       POCL_UNLOCK (d->work_lock);
       pthread_join (d->thread, NULL);
+      if (d->svm_arena)
+        CFRelease (d->svm_arena);
+      free (d->svm_blocks);
       CFRelease (d->queue);
       CFRelease (d->device);
       POCL_DESTROY_COND (d->work_cond);
@@ -334,7 +551,8 @@ static void
 append_log (cl_program program, cl_uint device_i, const char *text)
 {
   if (text && text[0])
-    pocl_append_to_buildlog (program, device_i, strdup (text), strlen (text));
+    pocl_append_to_buildlog (program, device_i, strdup (text),
+                             strlen (text) + 1);
 }
 
 /* clCompileProgram and libraries leave LLVM bitcode, after a header that
@@ -390,6 +608,9 @@ compile_options (void)
   /* OpenCL wants IEEE results unless the program asks otherwise */
   opts.mathMode = MTLMathModeSafe;
   opts.languageVersion = MTLLanguageVersion3_0;
+  if (@available (macOS 15.0, *))
+    if (metal_msl_minor >= 2)
+      opts.languageVersion = MTLLanguageVersion3_2;
   return opts;
 }
 
@@ -403,6 +624,8 @@ free_metal_program (metal_program_t *mp)
       if (mp->kernels[k].pipelines)
         CFRelease (mp->kernels[k].pipelines);
     }
+  if (mp->vars_buffer)
+    CFRelease (mp->vars_buffer);
   metal_program_free (mp);
   free (mp);
 }
@@ -451,6 +674,7 @@ finish_program (cl_program program, cl_uint device_i, metal_program_t *mp)
     }
 
   program->data[device_i] = mp;
+  program->global_var_total_size[device_i] = mp->vars_size;
   return CL_SUCCESS;
 }
 
@@ -523,14 +747,14 @@ is_spirv (const void *binary, size_t length)
 /* bitcode to an executable, or to a library when library is set */
 static int
 link_bitcode (cl_program program, cl_uint device_i, unsigned n,
-              const void *const *bcs, const size_t *sizes, int library)
+              const void *const *bcs, const size_t *sizes, int library,
+              const char *options)
 {
   void *out = NULL;
   size_t out_size = 0;
   char *log = NULL;
   metal_program_t *mp;
-  int e = metal_link (n, bcs, sizes, program->compiler_options, library,
-                      &out, &out_size, &log);
+  int e = metal_link (n, bcs, sizes, options, library, &out, &out_size, &log);
 
   append_log (program, device_i, log);
   free (log);
@@ -592,7 +816,7 @@ pocl_metal_link_program (cl_program program, cl_uint device_i,
           sizes[i] = size - sizeof (bitcode_header_t);
         }
       return link_bitcode (program, device_i, num_input_programs, bcs, sizes,
-                           create_library);
+                           create_library, program->compiler_options);
     }
 }
 
@@ -604,8 +828,42 @@ pocl_metal_build_binary (cl_program program, cl_uint device_i,
     {
       metal_program_t *mp;
 
+      /* SPIR-V builds again, as its spec constants may have changed */
+      if (program->data[device_i] && program->program_il)
+        {
+          pocl_metal_free_program (program->devices[device_i], program,
+                                   device_i);
+          POCL_MEM_FREE (program->binaries[device_i]);
+          program->binary_sizes[device_i] = 0;
+        }
       if (program->data[device_i])
         return CL_SUCCESS;
+      /* SPIR-V from clCreateProgramWithIL: the translator makes LLVM IR,
+         which clspv takes like its own */
+      if (program->program_il && program->program_il_size)
+        {
+          if (pocl_regen_spirv_binary (program, device_i))
+            return CL_BUILD_PROGRAM_FAILURE;
+          const void *bc = program->binaries[device_i];
+          size_t size = program->binary_sizes[device_i];
+
+          /* SPIR-V programs follow OpenCL C 2.0 and later rules */
+          if (link_program)
+            {
+              const char *o = program->compiler_options;
+              char opts[strlen (o ? o : "") + 16];
+
+              snprintf (opts, sizeof opts, "-cl-std=CL3.0 %s", o ? o : "");
+              return link_bitcode (program, device_i, 1, &bc, &size, 0,
+                                   strstr (opts + 14, "-cl-std=") ? o : opts);
+            }
+          void *obj = with_header (bc, size,
+                                   CL_PROGRAM_BINARY_TYPE_COMPILED_OBJECT,
+                                   &program->binary_sizes[device_i]);
+          free (program->binaries[device_i]);
+          program->binaries[device_i] = obj;
+          return obj ? CL_SUCCESS : CL_OUT_OF_HOST_MEMORY;
+        }
       if (pocl_is_apple_bitcode (program->binaries[device_i],
                                  program->binary_sizes[device_i]))
         {
@@ -618,7 +876,8 @@ pocl_metal_build_binary (cl_program program, cl_uint device_i,
           free (log);
           if (!e)
             e = link_bitcode (program, device_i, 1,
-                              (const void *const *)&bc, &size, 0);
+                              (const void *const *)&bc, &size, 0,
+                              program->compiler_options);
           else
             e = CL_BUILD_PROGRAM_FAILURE;
           free (bc);
@@ -633,7 +892,8 @@ pocl_metal_build_binary (cl_program program, cl_uint device_i,
               = program->binary_sizes[device_i] - sizeof (bitcode_header_t);
 
           return link_program
-                     ? link_bitcode (program, device_i, 1, &bc, &size, 0)
+                     ? link_bitcode (program, device_i, 1, &bc, &size, 0,
+                                     program->compiler_options)
                      : CL_SUCCESS;
         }
       if (!is_spirv (program->binaries[device_i],
@@ -653,6 +913,41 @@ pocl_metal_build_binary (cl_program program, cl_uint device_i,
           return CL_BUILD_PROGRAM_FAILURE;
         }
       return finish_program (program, device_i, mp);
+    }
+}
+
+/* a SIMD group is 32 threads, the last one of a work-group fewer */
+static cl_int
+metal_get_subgroup_info (cl_device_id dev, cl_kernel kernel,
+                         unsigned program_device_i,
+                         cl_kernel_sub_group_info param_name,
+                         size_t input_value_size, const void *input_value,
+                         size_t param_value_size, void *param_value,
+                         size_t *param_value_size_ret)
+{
+  size_t local = 1;
+
+  for (size_t i = 0; i < 3 && i < input_value_size / sizeof (size_t); i++)
+    local *= ((const size_t *)input_value)[i];
+  switch (param_name)
+    {
+    case CL_KERNEL_MAX_SUB_GROUP_SIZE_FOR_NDRANGE:
+      POCL_RETURN_GETINFO (size_t, MIN (local, (size_t)METAL_SIMD_WIDTH));
+    case CL_KERNEL_SUB_GROUP_COUNT_FOR_NDRANGE:
+      POCL_RETURN_GETINFO (size_t,
+                           (local + METAL_SIMD_WIDTH - 1) / METAL_SIMD_WIDTH);
+    case CL_KERNEL_LOCAL_SIZE_FOR_SUB_GROUP_COUNT:
+      {
+        size_t n = input_value ? *(const size_t *)input_value : 0;
+        size_t nd[3] = { n * METAL_SIMD_WIDTH, 1, 1 };
+
+        if (!n || nd[0] > dev->max_work_group_size)
+          nd[0] = nd[1] = nd[2] = 0;
+        POCL_RETURN_GETINFO_ARRAY (size_t, param_value_size / sizeof (size_t),
+                                   nd);
+      }
+    default:
+      return CL_INVALID_VALUE;
     }
 }
 
@@ -741,7 +1036,21 @@ pocl_metal_setup_metadata (cl_device_id device, cl_program program,
       km->attributes = strdup (k->attributes);
       km->num_locals = 0;
       if (km->devices)
-        km->devices[program_device_i].local_mem_size = mp->static_local_size;
+        {
+          km->devices[program_device_i].local_mem_size = mp->static_local_size;
+          /* a kernel that needs many registers runs fewer threads in a group */
+          id<MTLLibrary> lib = (__bridge id<MTLLibrary>)k->library;
+          id<MTLFunction> fn = [lib newFunctionWithName:@(k->entry)
+                                         constantValues:[MTLFunctionConstantValues new]
+                                                  error:nil];
+          id<MTLComputePipelineState> ps
+              = fn ? [lib.device newComputePipelineStateWithFunction:fn
+                                                              error:nil]
+                   : nil;
+          if (ps)
+            km->devices[program_device_i].max_workgroup_size
+                = ps.maxTotalThreadsPerThreadgroup;
+        }
       km->has_arg_metadata = POCL_HAS_KERNEL_ARG_ADDRESS_QUALIFIER
                              | POCL_HAS_KERNEL_ARG_ACCESS_QUALIFIER
                              | POCL_HAS_KERNEL_ARG_TYPE_NAME
@@ -857,6 +1166,9 @@ pipeline_for (metal_program_t *mp, const metal_kernel_t *k,
     }
   if (mp->dim_spec != UINT32_MAX)
     [fcv setConstantValue:&dim type:MTLDataTypeUInt atIndex:mp->dim_spec];
+  uint32_t simd = METAL_SIMD_WIDTH;
+  if (mp->sg_spec != UINT32_MAX)
+    [fcv setConstantValue:&simd type:MTLDataTypeUInt atIndex:mp->sg_spec];
 
   /* a __local argument is a threadgroup array, and MSL can't size an array
      with a function constant: SPIRV-Cross sizes it with a macro instead */
@@ -1178,12 +1490,11 @@ pocl_metal_run (void *data, _cl_command_node *cmd)
         return;
 
       id<MTLDevice> mdev = (__bridge id<MTLDevice>)d->device;
-      id<MTLComputePipelineState> ps = pipeline_for (mp, k, args, local, offset, pc->work_dim);
-      if (ps == nil)
-        {
-          pc->execution_failed = 1;
-          return;
-        }
+      size_t global[3];
+      for (int i = 0; i < 3; i++)
+        global[i] = cmd->command.run.global_size[i]
+                        ? cmd->command.run.global_size[i]
+                        : groups[i] * local[i];
 
       id<MTLCommandBuffer> cb =
           [(__bridge id<MTLCommandQueue>)d->queue commandBuffer];
@@ -1193,6 +1504,7 @@ pocl_metal_run (void *data, _cl_command_node *cmd)
       uint32_t block_index = UINT32_MAX, block_size = 0;
       metal_image_t images[k->nargs ? k->nargs : 1];
       NSMutableArray *keep = [NSMutableArray new];
+      NSMutableDictionary *wrapped = [NSMutableDictionary new];
       int nimages = 0;
 
       memset (push, 0, sizeof push);
@@ -1229,7 +1541,6 @@ pocl_metal_run (void *data, _cl_command_node *cmd)
         }
 
       id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-      [enc setComputePipelineState:ps];
 
       for (uint32_t a = 0; a < k->nargs; a++)
         {
@@ -1251,8 +1562,9 @@ pocl_metal_run (void *data, _cl_command_node *cmd)
 
                 if (al->value && al->is_raw_ptr)
                   {
-                    ptr = *(char **)al->value;
-                    size = 1;
+                    /* an SVM pointer: the kernel moves it to the arena's
+                       device address itself */
+                    addr = (uint64_t)*(char **)al->value;
                   }
                 else if (al->value && *(cl_mem *)al->value)
                   {
@@ -1260,6 +1572,48 @@ pocl_metal_run (void *data, _cl_command_node *cmd)
                     ptr = (char *)m->device_ptrs[dev->global_mem_id].mem_ptr
                           + al->offset;
                     size = m->size - al->offset;
+                    /* a buffer over SVM memory is an SVM pointer too, so
+                       pointers the kernel stores mean the same on the host */
+                    if (d->svm_arena && ptr >= d->svm_host
+                        && ptr < d->svm_host + d->svm_size
+                        && mp->svm_pc_offset != UINT32_MAX)
+                      {
+                        addr = (uint64_t)ptr;
+                        ptr = NULL;
+                      }
+                    /* one wrap per buffer, so a buffer passed twice, or with
+                       its sub-buffers, has one address */
+                    cl_mem root = m;
+                    while (root->parent)
+                      root = root->parent;
+                    char *base
+                        = root->device_ptrs[dev->global_mem_id].mem_ptr;
+                    if (ptr && base && ptr >= base && ptr <= base + root->size)
+                      {
+                        NSValue *key = [NSValue valueWithPointer:base];
+                        NSArray *w = wrapped[key];
+                        if (!w)
+                          {
+                            NSUInteger off = 0;
+                            id<MTLBuffer> b = wrap (mdev, base, root->size, &off);
+                            if (b)
+                              {
+                                w = @[ b, @(off) ];
+                                wrapped[key] = w;
+                                [keep addObject:b];
+                                [enc useResource:b
+                                           usage:MTLResourceUsageRead
+                                                 | MTLResourceUsageWrite];
+                              }
+                          }
+                        if (w)
+                          {
+                            addr = ((id<MTLBuffer>)w[0]).gpuAddress
+                                   + [w[1] unsignedLongLongValue]
+                                   + (uint64_t)(ptr - base);
+                            ptr = NULL;
+                          }
+                      }
                   }
                 if (ptr)
                   {
@@ -1360,20 +1714,6 @@ pocl_metal_run (void *data, _cl_command_node *cmd)
             }
         }
 
-      uint32_t vals[METAL_PC_COUNT][3];
-      for (int i = 0; i < 3; i++)
-        {
-          vals[METAL_PC_GLOBAL_OFFSET][i] = (uint32_t)offset[i];
-          vals[METAL_PC_ENQUEUED_LOCAL_SIZE][i] = (uint32_t)local[i];
-          vals[METAL_PC_GLOBAL_SIZE][i] = (uint32_t)(groups[i] * local[i]);
-          vals[METAL_PC_REGION_OFFSET][i] = (uint32_t)offset[i];
-          vals[METAL_PC_NUM_WORKGROUPS][i] = (uint32_t)groups[i];
-          vals[METAL_PC_REGION_GROUP_OFFSET][i] = 0;
-        }
-      for (int s = 0; s < METAL_PC_COUNT; s++)
-        if (mp->pc_offset[s] != UINT32_MAX
-            && mp->pc_offset[s] + 12 <= sizeof push)
-          memcpy (push + mp->pc_offset[s], vals[s], 12);
       for (uint32_t c = 0; c < mp->nconsts; c++)
         {
           const metal_const_t *mc = &mp->consts[c];
@@ -1391,6 +1731,42 @@ pocl_metal_run (void *data, _cl_command_node *cmd)
           [enc useResource:b usage:MTLResourceUsageRead];
           if (mc->pc_offset < sizeof push - 8)
             memcpy (push + mc->pc_offset, &addr, 8);
+        }
+
+      if (mp->svm_pc_offset != UINT32_MAX && mp->svm_pc_offset + 24 <= sizeof push)
+        {
+          uint64_t arena[3] = { (uint64_t)d->svm_host, d->svm_dev,
+                                d->svm_size };
+          memcpy (push + mp->svm_pc_offset, arena, sizeof arena);
+          if (d->svm_arena)
+            [enc useResource:(__bridge id<MTLBuffer>)d->svm_arena
+                       usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        }
+
+      if (mp->vars_pc_offset != UINT32_MAX)
+        {
+          if (!mp->vars_buffer)
+            {
+              id<MTLBuffer> b = [mdev
+                  newBufferWithLength:mp->vars_size ? mp->vars_size : 1
+                              options:MTLResourceStorageModeShared];
+              memcpy (b.contents, mp->vars_data, mp->vars_size);
+              /* a pointer to another variable is that one's address */
+              for (uint32_t r = 0; r < mp->nvars_relocs; r++)
+                {
+                  uint64_t addr = b.gpuAddress + mp->vars_relocs[2 * r];
+                  if (mp->vars_relocs[2 * r + 1] + 8 <= mp->vars_size)
+                    memcpy ((char *)b.contents + mp->vars_relocs[2 * r + 1],
+                            &addr, 8);
+                }
+              mp->vars_buffer = (__bridge_retained void *)b;
+            }
+          id<MTLBuffer> vars = (__bridge id<MTLBuffer>)mp->vars_buffer;
+          uint64_t addr = vars.gpuAddress;
+          [enc useResource:vars
+                     usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+          if (mp->vars_pc_offset < sizeof push - 8)
+            memcpy (push + mp->vars_pc_offset, &addr, 8);
         }
 
       id<MTLBuffer> printf_buf = nil;
@@ -1413,14 +1789,82 @@ pocl_metal_run (void *data, _cl_command_node *cmd)
 
       if (block_index != UINT32_MAX)
         [enc setBytes:block length:(block_size + 15) & ~15u atIndex:block_index];
-      /* last, once every address is in */
-      if (mp->pc_size)
-        [enc setBytes:push
-               length:(mp->pc_size + 15) & ~15u
-              atIndex:METAL_PUSH_BUFFER_INDEX];
 
-      [enc dispatchThreadgroups:MTLSizeMake (groups[0], groups[1], groups[2])
-          threadsPerThreadgroup:MTLSizeMake (local[0], local[1], local[2])];
+      /* a range that isn't a multiple of the local size runs as up to 8
+         uniform regions: the whole groups, and the smaller last group in
+         each dimension, which clspv finds through the region offsets */
+      for (int r = 0; r < 8; r++)
+        {
+          size_t rlocal[3], rgroups[3], start[3];
+          int skip = 0;
+
+          for (int i = 0; i < 3; i++)
+            {
+              size_t whole = global[i] / local[i], rest = global[i] % local[i];
+
+              if ((r >> i) & 1)
+                {
+                  rlocal[i] = rest;
+                  rgroups[i] = 1;
+                  start[i] = whole * local[i];
+                }
+              else
+                {
+                  rlocal[i] = local[i];
+                  rgroups[i] = whole;
+                  start[i] = 0;
+                }
+              if (!rlocal[i] || !rgroups[i])
+                skip = 1;
+            }
+          if (skip)
+            continue;
+
+          id<MTLComputePipelineState> ps
+              = pipeline_for (mp, k, args, rlocal, offset, pc->work_dim);
+          if (ps == nil)
+            {
+              [enc endEncoding];
+              pc->execution_failed = 1;
+              return;
+            }
+          if (rlocal[0] * rlocal[1] * rlocal[2] > ps.maxTotalThreadsPerThreadgroup)
+            {
+              POCL_MSG_ERR ("Metal: %s runs at most %lu threads in a group\n",
+                            k->name,
+                            (unsigned long)ps.maxTotalThreadsPerThreadgroup);
+              [enc endEncoding];
+              pc->execution_failed = 1;
+              return;
+            }
+          [enc setComputePipelineState:ps];
+
+          uint32_t vals[METAL_PC_COUNT][3];
+          for (int i = 0; i < 3; i++)
+            {
+              vals[METAL_PC_GLOBAL_OFFSET][i] = (uint32_t)offset[i];
+              vals[METAL_PC_ENQUEUED_LOCAL_SIZE][i] = (uint32_t)local[i];
+              vals[METAL_PC_GLOBAL_SIZE][i] = (uint32_t)global[i];
+              vals[METAL_PC_REGION_OFFSET][i] = (uint32_t)(offset[i] + start[i]);
+              vals[METAL_PC_NUM_WORKGROUPS][i] = (uint32_t)groups[i];
+              vals[METAL_PC_REGION_GROUP_OFFSET][i]
+                  = (uint32_t)(start[i] / local[i]);
+            }
+          for (int s = 0; s < METAL_PC_COUNT; s++)
+            if (mp->pc_offset[s] != UINT32_MAX
+                && mp->pc_offset[s] + 12 <= sizeof push)
+              memcpy (push + mp->pc_offset[s], vals[s], 12);
+          /* last, once every address is in */
+          if (mp->pc_size)
+            [enc setBytes:push
+                   length:(mp->pc_size + 15) & ~15u
+                  atIndex:METAL_PUSH_BUFFER_INDEX];
+
+          [enc dispatchThreadgroups:MTLSizeMake (rgroups[0], rgroups[1],
+                                                 rgroups[2])
+              threadsPerThreadgroup:MTLSizeMake (rlocal[0], rlocal[1],
+                                                 rlocal[2])];
+        }
       [enc endEncoding];
 
       /* and back out of the textures the kernel may have written */

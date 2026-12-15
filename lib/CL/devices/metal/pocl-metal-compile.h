@@ -31,6 +31,7 @@
 #define METAL_MAX_BUFFER_INDEX 29
 #define METAL_MAX_TEXTURE_INDEX 127
 #define METAL_MAX_SAMPLER_INDEX 15
+#define METAL_SIMD_WIDTH 32
 
 enum
 {
@@ -123,6 +124,7 @@ typedef struct
   uint32_t wg_spec[3];  /* spec ids of the work-group size, or UINT32_MAX */
   uint32_t off_spec[3]; /* spec ids of the global offset, or UINT32_MAX */
   uint32_t dim_spec;    /* spec id of the work dimension, or UINT32_MAX */
+  uint32_t sg_spec;     /* spec id of the largest sub-group size, or UINT32_MAX */
   metal_const_t *consts;
   uint32_t nconsts;
   metal_literal_sampler_t *samplers;
@@ -135,6 +137,16 @@ typedef struct
      goes at printf_pc_offset, or UINT32_MAX when it has a slot */
   uint32_t printf_set, printf_binding, printf_index, printf_size;
   uint32_t printf_pc_offset;
+  /* program-scope variables: one buffer for the program's life, its address
+     at vars_pc_offset (UINT32_MAX when there are none), its initial bytes,
+     and (object offset, pointer offset) pairs for the pointers in it */
+  uint32_t vars_pc_offset;
+  uint32_t svm_pc_offset; /* the SVM arena, or UINT32_MAX */
+  unsigned char *vars_data;
+  size_t vars_size;
+  uint32_t *vars_relocs;
+  uint32_t nvars_relocs;
+  void *vars_buffer; /* id<MTLBuffer>, made at first use */
 } metal_program_t;
 
 /* headers given to clCompileProgram, by include name */
@@ -147,6 +159,26 @@ typedef struct
 
 /* clspv, then the reflection, then SPIRV-Cross. Fills p, and p->log on error.
    Returns 0 on success. */
+/* OpenCL C 3.0 features the GPU device takes: those clspv's
+   --enable-feature-macros knows, then __opencl_c_fp16, which clang defines
+   itself with cl_khr_fp16 */
+#define METAL_CLSPV_FEATURES                                               \
+  "__opencl_c_images,__opencl_c_3d_image_writes,__opencl_c_int64,"          \
+  "__opencl_c_subgroups,__opencl_c_program_scope_global_variables,"         \
+  "__opencl_c_read_write_images,"                                          \
+  "__opencl_c_integer_dot_product_input_4x8bit,"                           \
+  "__opencl_c_integer_dot_product_input_4x8bit_packed,"                    \
+  "__opencl_c_work_group_collective_functions"
+/* acquire, release and seq_cst atomics, from fences MSL 3.2 has */
+#define METAL_ATOMIC_FEATURES                                              \
+  ",__opencl_c_atomic_order_acq_rel,__opencl_c_atomic_order_seq_cst,"      \
+  "__opencl_c_atomic_scope_device"
+/* METAL_CLSPV_FEATURES, with METAL_ATOMIC_FEATURES where the OS has them */
+extern const char *metal_clspv_features;
+
+/* 3.x, the MSL version kernels are written in */
+extern int metal_msl_minor;
+
 int metal_compile (const char *source, const char *options,
                    metal_program_t *p);
 /* OpenCL C to LLVM bitcode, for clCompileProgram */
